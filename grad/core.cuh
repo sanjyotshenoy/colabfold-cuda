@@ -93,6 +93,10 @@ inline void init() {
   uint64_t keepAll = UINT64_MAX;
   GK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keepAll));
 }
+inline void setStream(cudaStream_t s) {
+  STREAM = s;
+  if (BLAS) GB(cublasSetStream(BLAS, s));
+}
 inline void setBf16(bool on) { BF16 = on; }
 // DETERMINISTIC: every gradient bitwise the same run to run and process to process. The flash backward accumulates dQ
 // and the attention-bias gradients in fixed point (an integer sum is the same in any order) where it otherwise uses
@@ -153,6 +157,7 @@ struct Arena {
   char* base = nullptr;
   size_t reserved = 0, mapped = 0, step = 0;
   CUmemAllocationProp prop{};
+  std::vector<CUmemGenericAllocationHandle> handles;
   void growable() {
     if (base || !chunks.empty()) { fprintf(stderr, "Arena::growable: the arena is already in use\n"); exit(1); }
     int dev; GK(cudaGetDevice(&dev));
@@ -173,6 +178,7 @@ struct Arena {
     GV(vmCalls().map((CUdeviceptr)(base + mapped), bytes, 0, h, 0));
     CUmemAccessDesc acc{}; acc.location = prop.location; acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     GV(vmCalls().access((CUdeviceptr)(base + mapped), bytes, &acc, 1));
+    handles.push_back(h);
     mapped = want;
   }
   real* get(size_t n) {
@@ -205,6 +211,18 @@ struct Arena {
     if (base) { reset(); return; }   // (a growable arena keeps its mapping: its peak is what the next step needs)
     for (auto& c : chunks) GK(cudaFree(c.first));
     chunks.clear(); reset();
+  }
+  void unmapPhysical() {
+    GK(cudaStreamSynchronize(STREAM));
+    if (base && mapped > 0) {
+      GV(vmCalls().unmap((CUdeviceptr)base, mapped));
+      for (CUmemGenericAllocationHandle h : handles) GV(vmCalls().release(h));
+      handles.clear();
+      mapped = 0;
+    }
+    for (auto& c : chunks) GK(cudaFree(c.first));
+    chunks.clear();
+    chunk = at = used = high = 0;
   }
 };
 inline Arena ARENA;
@@ -401,6 +419,19 @@ __global__ void biasK(real* y, const real* b, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) y[t] += b[t % C];
 }
+__global__ void bias4K(float4* __restrict__ y, const float4* __restrict__ b, size_t rows, int C4) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < rows * C4) {
+    const float4 v = y[t], bv = b[t % C4];
+    y[t] = make_float4(v.x + bv.x, v.y + bv.y, v.z + bv.z, v.w + bv.w);
+  }
+}
+inline void biasAdd(real* y, const real* b, size_t rows, int C) {
+  if (sizeof(real) == 4 && C % 4 == 0 && !(((uintptr_t)y | (uintptr_t)b) & 15))
+    bias4K<<<blocks(rows * (C / 4)), 256, 0, STREAM>>>(reinterpret_cast<float4*>(y), reinterpret_cast<const float4*>(b), rows, C / 4);
+  else
+    biasK<<<blocks(rows * C), 256, 0, STREAM>>>(y, b, rows, C);
+}
 // g[c] += sum over rows of d[r, c]; a block a column tile, rows strided, one atomic a column a block
 __global__ void colSumK(real* g, const real* d, size_t rows, int C, int ld, unsigned long long* fx = nullptr) {
   int c = blockIdx.x * 32 + threadIdx.x;
@@ -453,10 +484,12 @@ struct Linear {
   Param w, b;
   int K = 0, N = 0;
   bool hasBias = true, trans = false;
+  const void* wbf = nullptr;   // optional pre-cast BF16 weight cache (frozen weights)
+  const void* bbf = nullptr;   // optional pre-cast BF16 bias cache (frozen weights)
   void forward(const real* x, real* y, size_t rows, real beta = 0) const {
     if (trans) mmBT(x, w.w, y, (int)rows, N, K, beta);
     else mm(x, w.w, y, (int)rows, K, N, beta);
-    if (hasBias) biasK<<<blocks(rows * N), 256, 0, STREAM>>>(y, b.w, rows, N);
+    if (hasBias) biasAdd(y, b.w, rows, N);
   }
   // dW += x^T dy, db += colsum dy; dx (+)= dy W^T when dx is not null
   void backward(const real* x, const real* dy, real* dx, size_t rows, bool accumulate = false) {
@@ -674,15 +707,19 @@ template <class Y>
 inline void linearFwdBf(const Linear& l, const bf* x, Y* y, size_t rows, float beta = 0, bool relu = false) {
   {
     Scratch scratch;
-    const bf* w = toBf(l.w.w, (size_t)l.K * l.N);
+    const bf* w = l.wbf ? static_cast<const bf*>(l.wbf) : toBf(l.w.w, (size_t)l.K * l.N);
     if (sizeof(Y) == 2 && (l.hasBias || relu)) {   // (a float output's float bias: cuBLASLt plans it, then refuses it)
-      ltLinear(x, w, l.trans, l.hasBias ? toBf(l.b.w, l.N) : bfZeros(l.N), relu, y, (int)rows, l.K, l.N, beta);
+      const bf* bb = l.bbf ? static_cast<const bf*>(l.bbf) : (l.hasBias ? toBf(l.b.w, l.N) : bfZeros(l.N));
+      ltLinear(x, w, l.trans, bb, relu, y, (int)rows, l.K, l.N, beta);
       return;
     }
     if (l.trans) mmBTBf(x, w, y, (int)rows, l.N, l.K, beta);
     else mmBf(x, w, y, (int)rows, l.K, l.N, beta);
   }
-  if (l.hasBias) biasAddK<<<blocks(rows * l.N), 256, 0, STREAM>>>(y, l.b.w, rows, l.N);
+  if (l.hasBias) {
+    if constexpr (sizeof(Y) == 4) biasAdd(y, l.b.w, rows, l.N);
+    else biasAddK<<<blocks(rows * l.N), 256, 0, STREAM>>>(y, l.b.w, rows, l.N);
+  }
   if (relu) { fprintf(stderr, "linearFwdBf: relu on a float output\n"); exit(1); }
 }
 template <class DX>
@@ -692,7 +729,7 @@ inline void linearBwdBf(Linear& l, const bf* x, const bf* dy, DX* dx, size_t row
   if (l.hasBias) colSumBf(l.b.g, dy, rows, l.N, l.N);
   if (!dx) return;
   Scratch scratch;
-  const bf* w = toBf(l.w.w, (size_t)l.K * l.N);
+  const bf* w = l.wbf ? static_cast<const bf*>(l.wbf) : toBf(l.w.w, (size_t)l.K * l.N);
   if (l.trans) mmBf(dy, w, dx, (int)rows, l.N, l.K, accumulate ? 1.f : 0.f);
   else mmBTBf(dy, w, dx, (int)rows, l.K, l.N, accumulate ? 1.f : 0.f);
 }

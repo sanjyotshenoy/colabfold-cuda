@@ -187,7 +187,8 @@ __device__ __forceinline__ void gradAdd(float* p, unsigned long long* f, float v
 // the extent of bias j's gradient: what a fixed-point copy of it must cover
 inline size_t biasExtent(const Sdpa& a, int j) {
   const Bias& B = a.bias[j];
-  return (size_t)((B.sb ? (B.bm ? B.bm : a.B) - 1 : 0) * B.sb + (B.sh ? a.H - 1 : 0) * B.sh + (long long)(a.Q - 1) * B.sq + a.K);
+  const long long nb = B.bm ? B.bm : (B.bdiv > 1 ? (a.B + B.bdiv - 1) / B.bdiv : a.B);
+  return (size_t)((B.sb ? nb - 1 : 0) * B.sb + (B.sh ? a.H - 1 : 0) * B.sh + (long long)(a.Q - 1) * B.sq + a.K);
 }
 __device__ __forceinline__ float logit(float s, float add, const Sdpa& a) {
   if (add == -INFINITY) return -INFINITY;
@@ -666,8 +667,14 @@ inline const uint16_t* headsBf(const X* x, int ld, int B, int N, int H, int D, i
 }
 // the [q][k] biases (sq != 0) summed into one bf16 tile [Bb][Hh][Qp][Kp] (Bb, Hh 1 where every such bias
 // broadcasts), zero past Q and K
-struct BiasTile { const uint16_t* p = nullptr; long long sb = 0, sh = 0; int ld = 0; };
-__global__ void biasBfK(Sdpa a, uint16_t* __restrict__ out, int Bb, int Hh, int Qp, int Kp) {
+struct BiasTile {
+  const uint16_t* p = nullptr;
+  long long sb = 0, sh = 0;
+  int ld = 0;
+  int bdiv = 1;
+  __device__ __forceinline__ long long off(int b) const { return (long long)(b / bdiv) * sb; }
+};
+__global__ void biasBfK(Sdpa a, uint16_t* __restrict__ out, int Bb, int Hh, int Qp, int Kp, int bdiv) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)Bb * Hh * Qp * Kp) return;
   const int k = (int)(i % Kp), q = (int)((i / Kp) % Qp), h = (int)((i / ((size_t)Kp * Qp)) % Hh);
@@ -676,23 +683,35 @@ __global__ void biasBfK(Sdpa a, uint16_t* __restrict__ out, int Bb, int Hh, int 
   if (q < a.Q && k < a.K)
     for (int j = 0; j < 2; ++j) {
       const Bias& B = a.bias[j];
-      if (B.p && B.sq != 0) v += B.p[B.off(b) + h * B.sh + (long long)q * B.sq + k];
+      if (B.p && B.sq != 0) v += B.p[B.off((long long)b * bdiv) + h * B.sh + (long long)q * B.sq + k];
     }
   out[i] = (uint16_t)(bf2(v, 0.f) & 0xffff);
 }
 inline BiasTile biasBf(const Sdpa& a, int Qp, int Kp) {
   BiasTile t;
   bool any = false, perB = false, perH = false;
+  int commonDiv = 0;
+  bool divOk = true;
   for (int j = 0; j < 2; ++j) {
     const Bias& B = a.bias[j];
-    if (B.p && B.sq != 0) { any = true; perB |= B.sb != 0; perH |= B.sh != 0; }
+    if (B.p && B.sq != 0) {
+      any = true;
+      perH |= B.sh != 0;
+      if (B.sb != 0) {
+        perB = true;
+        if (B.bm != 0 || B.bdiv <= 1) divOk = false;
+        else if (commonDiv == 0) commonDiv = B.bdiv;
+        else if (commonDiv != B.bdiv) divOk = false;
+      }
+    }
   }
   if (!any) return t;
-  const int Bb = perB ? a.B : 1, Hh = perH ? a.H : 1;
+  const int bdiv = (perB && divOk && commonDiv > 1) ? commonDiv : 1;
+  const int Bb = perB ? (a.B + bdiv - 1) / bdiv : 1, Hh = perH ? a.H : 1;
   const size_t n = (size_t)Bb * Hh * Qp * Kp;
   uint16_t* out = reinterpret_cast<uint16_t*>(ARENA.get((n + 1) / 2));
-  biasBfK<<<blocks(n), 256, 0, STREAM>>>(a, out, Bb, Hh, Qp, Kp);
-  t.p = out; t.sb = perB ? (long long)Hh * Qp * Kp : 0; t.sh = perH ? (long long)Qp * Kp : 0; t.ld = Kp;
+  biasBfK<<<blocks(n), 256, 0, STREAM>>>(a, out, Bb, Hh, Qp, Kp, bdiv);
+  t.p = out; t.sb = perB ? (long long)Hh * Qp * Kp : 0; t.sh = perH ? (long long)Qp * Kp : 0; t.ld = Kp; t.bdiv = bdiv;
   return t;
 }
 // 2^x in one MUFU instruction (2^-inf = 0); the exponentials below are taken in base 2
@@ -739,7 +758,7 @@ __global__ void __launch_bounds__(THREADS) fwdBf(Sdpa a, BiasTile bt, HSrc qs_, 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int q0 = qb * BR, qr0 = q0 + warp * 16;
   const size_t bh = (size_t)b * a.H + h;
-  const uint16_t* tp = bt.p ? bt.p + b * bt.sb + h * bt.sh + (size_t)q0 * bt.ld : nullptr;
+  const uint16_t* tp = bt.p ? bt.p + bt.off(b) + h * bt.sh + (size_t)q0 * bt.ld : nullptr;
   auto issue = [&](int st, int k0) {
     loadH<DP, BC, false>(Kb + st * BC * LK, LK, ks_, b, h, k0);
     loadH<DP, BC, false>(Vb + st * BC * LK, LK, vs_, b, h, k0);
@@ -979,7 +998,7 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int k0 = kb * BC, kl0 = warp * 16;
   const size_t bh = (size_t)b * a.H + h;
-  const uint16_t* tp = bt.p ? bt.p + b * bt.sb + h * bt.sh + k0 : nullptr;
+  const uint16_t* tp = bt.p ? bt.p + bt.off(b) + h * bt.sh + k0 : nullptr;
   const float* lseb = lse + bh * a.Q;
   const float* lgb = lseb + (size_t)a.B * a.H * a.Q;
   const float* Dib = Di + bh * a.Q;
@@ -1683,7 +1702,7 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
   for (int j = 0; j < 2; ++j) {
     const Bias& B = a.bias[j];
     if (!B.grad || !a.deterministic) continue;
-    ext[j] = (size_t)((B.sb ? (B.bm ? B.bm : a.B) - 1 : 0) * B.sb + (B.sh ? a.H - 1 : 0) * B.sh + (long long)(a.Q - 1) * B.sq + a.K);
+    ext[j] = biasExtent(a, j);
     fx[j] = reinterpret_cast<unsigned long long*>(ARENA.get(2 * ext[j]));
     GK(cudaMemsetAsync(fx[j], 0, ext[j] * 8, STREAM));
   }

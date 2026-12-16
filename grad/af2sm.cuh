@@ -464,10 +464,14 @@ __device__ __forceinline__ unsigned long long smMix(unsigned long long x) {
   x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
   return x ^ (x >> 31);
 }
-__global__ void smDropK(real* x, size_t n, float rate, unsigned long long seed) {
+__global__ void smDropK(real* x, size_t n, float rate, unsigned long long seed,
+                        const unsigned long long* seedPtr = nullptr,
+                        unsigned long long salt = 0, unsigned long long subKey = 0) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
-  const float u = (float)(smMix(seed ^ smMix(t)) >> 40) * (1.f / 16777216.f);
+  const unsigned long long effSeed =
+      seedPtr ? (smMix((*seedPtr) ^ salt) * 64ull + subKey) : seed;
+  const float u = (float)(smMix(effSeed ^ smMix(t)) >> 40) * (1.f / 16777216.f);
   x[t] = u < rate ? (real)0 : x[t] / (1 - (real)rate);
 }
 
@@ -478,6 +482,8 @@ struct StructureModule {
   bool stopRotGradient = false;
   float dropRate = 0;                  // the fold iteration's dropout (AF2's training: 0.1); 0 off
   unsigned long long dropSeed = 0;     // a step's masks (set it afresh each step)
+  const unsigned long long* dropSeedPtr = nullptr; // optional device seed pointer for CUDA Graph replay
+  unsigned long long dropSalt = 0;
   unsigned long long dropKey(int iter, int which) const { return dropSeed * 64 + (unsigned long long)iter * 2 + which + 1; }
   LayerNorm singleLn, pairLn, attnLn, transLn;
   Linear initial, qs, ks, vs, qp, kp, vp, b2d, out, tr0, tr1, tr2, quat;
@@ -533,7 +539,11 @@ struct SmRun {
   int L = 0;
 };
 inline void smDrop(const StructureModule& m, real* x, size_t n, int iter, int which) {
-  if (m.dropRate > 0) smDropK<<<blocks(n), 256, 0, STREAM>>>(x, n, m.dropRate, m.dropKey(iter, which));
+  if (m.dropRate > 0) {
+    const unsigned long long subKey = (unsigned long long)iter * 2 + (unsigned long long)which + 1ull;
+    smDropK<<<blocks(n), 256, 0, STREAM>>>(
+        x, n, m.dropRate, m.dropKey(iter, which), m.dropSeedPtr, m.dropSalt, subKey);
+  }
 }
 // the side chain's ResNet (MultiRigidSidechain): relu(act) and relu(initial) projected and summed, two residual
 // blocks, the unnormalised angles
@@ -734,7 +744,8 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
     if (m.stopRotGradient) zeroRotationK<<<blocks((size_t)L * 12), 256, 0, STREAM>>>(drig, L);
   }
   // (the identity rigid at the start has no parameters: drig ends here)
-  softplusScaleBwdK<<<1, 32, 0, STREAM>>>(m.pointWeights.w, dw, m.pointWeights.g, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
+  if (m.pointWeights.g)
+    softplusScaleBwdK<<<1, 32, 0, STREAM>>>(m.pointWeights.w, dw, m.pointWeights.g, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
   m.b2d.backward(r.act2d, db2d, dact2d, pairs, true);
   if (dpair) lnBackward(m.pairLn, r.lp, dact2d, dpair, pairs, true);
   else { real* t = ARENA.get(pairs * m.C2); lnBackward(m.pairLn, r.lp, dact2d, t, pairs, false); }

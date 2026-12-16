@@ -156,17 +156,19 @@ __device__ inline void tmplFrame(const real* p, real* R, real* t) {     // N, CA
   real e2[3] = {e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]};
   for (int k = 0; k < 3; ++k) { R[k * 3] = e0[k]; R[k * 3 + 1] = e1[k]; R[k * 3 + 2] = e2[k]; }
 }
-__global__ void tmplPairFeatK(const int* tAatype, const real* tPos, const real* tMask, real* F, int L, bool multimer) {
+__global__ void tmplPairFeatK(const int* tAatype, const real* tPos, const real* tMask, real* F, int L, bool multimer,
+                              const int* asymId = nullptr, bool maskInterchain = false) {
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)L * L) return;
   int i = (int)(ij / L), j = (int)(ij % L);
+  const bool sameChain = (!maskInterchain || !asymId || asymId[i] == asymId[j]);
   int rawAi = tAatype[i], rawAj = tAatype[j];
   int pi = rawAi == 7 ? 1 : 3, pj = rawAj == 7 ? 1 : 3;
-  real pb = tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj];
+  real pb = sameChain ? (tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj]) : (real)0;
   real d2 = 0;
   for (int k = 0; k < 3; ++k) { real d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k]; d2 += d * d; }
   int dbin = -1;
-  if (!multimer || pb != 0)
+  if ((!multimer || pb != 0) && sameChain)
     for (int b = 0; b < 39; ++b) {
       float lo = 3.25f + (50.75f - 3.25f) * b / 38.f, hi = 3.25f + (50.75f - 3.25f) * (b + 1) / 38.f;
       if ((float)d2 > lo * lo && (float)d2 < (b + 1 < 39 ? hi * hi : 1e8f)) { dbin = b; break; }
@@ -181,13 +183,13 @@ __global__ void tmplPairFeatK(const int* tAatype, const real* tPos, const real* 
     real d[3] = {tj[0] - ti[0], tj[1] - ti[1], tj[2] - ti[2]}, v[3];
     for (int a = 0; a < 3; ++a) v[a] = R[a] * d[0] + R[3 + a] * d[1] + R[6 + a] * d[2];
     real nv = 1 / sqrt(fmax(v[0] * v[0] + v[1] * v[1] + v[2] * v[2], (real)1e-12));
-    real bb = sqrt(bbm(i) * bbm(j));
+    real bb = sameChain ? sqrt(bbm(i) * bbm(j)) : (real)0;
     if (dbin >= 0) f[dbin] = pb;
     f[39] = pb; f[40 + aj] = 1; f[62 + ai] = 1;
     f[84] = v[0] * nv * bb; f[85] = v[1] * nv * bb; f[86] = v[2] * nv * bb; f[87] = bb;
   } else {
-    real bb = bbm(i) * bbm(j);
-    if (dbin >= 0) f[dbin] = bb;
+    real bb = sameChain ? (bbm(i) * bbm(j)) : (real)0;
+    if (dbin >= 0) f[dbin] = pb * bb;
     f[39] = pb * bb; f[40 + aj] = bb; f[62 + ai] = bb; f[87] = bb;
   }
 }
@@ -309,17 +311,16 @@ __global__ void tmplPointAttnBwdK(const real* q, const real* k, const real* v, c
     }
   }
 }
-// the eight pair-input weights stacked into one [88, C], and back
+// the eight pair-input weights stacked into one [88, C] using pure async device-to-device copies (zero host sync)
 inline real* stackedPairWeights(Templates& m, bool grads) {
   real* out = ARENA.get((size_t)88 * m.C);
-  std::vector<const real*> parts(8); std::vector<int> rows(TMPL_ROWS, TMPL_ROWS + 8);
-  for (int k = 0; k < 8; ++k) parts[k] = grads ? m.w[k].g : m.w[k].w;
-  const real** dp = (const real**)ARENA.get((8 * sizeof(real*) + sizeof(real) - 1) / sizeof(real));
-  int* dr = (int*)ARENA.get(8);
-  GK(cudaMemcpyAsync(dp, parts.data(), 8 * sizeof(real*), cudaMemcpyHostToDevice, STREAM));
-  GK(cudaMemcpyAsync(dr, rows.data(), 8 * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  concatRowsK<<<88, std::max(m.C, 32), 0, STREAM>>>(dp, dr, 8, out, m.C);
-  GK(cudaStreamSynchronize(STREAM));           // (the pointer table is host memory)
+  size_t off = 0;
+  for (int k = 0; k < 8; ++k) {
+    const size_t n = (size_t)TMPL_ROWS[k] * m.C;
+    const real* src = grads ? m.w[k].g : m.w[k].w;
+    GK(cudaMemcpyAsync(out + off, src, n * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+    off += n;
+  }
   return out;
 }
 // F [T] of [L L, 88], pair [L L, Cz] -> out (+)= the template term (out may be pair)
@@ -380,7 +381,8 @@ inline void templatesBackward(Templates& m, const std::vector<const real*>& F, c
   const int L = s.L, T = s.T;
   const size_t pr = (size_t)L * L, PC = pr * m.C;
   std::vector<real*> dy(T);
-  real* dWcat = m.multimer ? ARENA.zeros((size_t)88 * m.C) : nullptr;
+  const bool wantGrad = m.multimer ? (m.w[0].g != nullptr) : (m.qw.g != nullptr);
+  real* dWcat = (m.multimer && wantGrad) ? ARENA.zeros((size_t)88 * m.C) : nullptr;
   real* dq = m.multimer ? ARENA.zeros(PC) : nullptr;
   if (m.multimer) {
     real* h = ARENA.get(PC); reluMeanK<<<blocks(PC), 256, 0, STREAM>>>(s.summed, h, (real)1 / T, PC);
@@ -389,18 +391,19 @@ inline void templatesBackward(Templates& m, const std::vector<const real*>& F, c
     for (int t = 0; t < T; ++t) dy[t] = ds;
   } else {
     const int HD = m.H * m.D;
-    colSum(m.ob.g, dout, pr, m.Cz);
-    mmAT(s.o, dout, m.ow.g, (int)pr, HD, m.Cz);
+    if (m.ob.g) colSum(m.ob.g, dout, pr, m.Cz);
+    if (m.ow.g) mmAT(s.o, dout, m.ow.g, (int)pr, HD, m.Cz);
     real* dO = ARENA.get(pr * HD); mmBT(dout, m.ow.w, dO, (int)pr, HD, m.Cz);
     real *dQ = ARENA.get(pr * HD), *dK = ARENA.get((size_t)T * pr * HD), *dV = ARENA.get((size_t)T * pr * HD);
     tmplPointAttnBwdK<<<blocks(pr * m.H), 256, 0, STREAM>>>(s.q, s.k, s.v, s.w, dO, dQ, dK, dV, pr, T, m.H, m.D);
     const real sc = (real)(1 / sqrt((double)m.D));
-    mmAT(pair, dQ, m.qw.g, (int)pr, m.Cz, HD, 1, sc);
+    if (m.qw.g) mmAT(pair, dQ, m.qw.g, (int)pr, m.Cz, HD, 1, sc);
     mmBT(dQ, m.qw.w, dpair, (int)pr, m.Cz, HD, 1, sc);
     for (int t = 0; t < T; ++t) {
       dy[t] = ARENA.get(PC);
       const real *dk = dK + (size_t)t * pr * HD, *dv = dV + (size_t)t * pr * HD;
-      mmAT(s.reps[t], dk, m.kw.g, (int)pr, m.C, HD); mmAT(s.reps[t], dv, m.vw.g, (int)pr, m.C, HD);
+      if (m.kw.g) mmAT(s.reps[t], dk, m.kw.g, (int)pr, m.C, HD);
+      if (m.vw.g) mmAT(s.reps[t], dv, m.vw.g, (int)pr, m.C, HD);
       mmBT(dk, m.kw.w, dy[t], (int)pr, m.C, HD); mmBT(dv, m.vw.w, dy[t], (int)pr, m.C, HD, 1);
     }
   }
@@ -408,13 +411,23 @@ inline void templatesBackward(Templates& m, const std::vector<const real*>& F, c
     Scratch sc;
     real* da = ARENA.get(PC); lnBackward(m.outLn, s.lo[t], dy[t], da, pr, false);
     pairStackBackward(m.blocks, s.ins[t], da, pairMask, L);
-    if (m.multimer) { add(dq, da, PC); mmAT(F[t], da, dWcat, (int)pr, 88, m.C); }
-    else m.emb.backward(F[t], da, nullptr, pr);
+    if (m.multimer) {
+      add(dq, da, PC);
+      if (dWcat) mmAT(F[t], da, dWcat, (int)pr, 88, m.C);
+    } else if (m.emb.w.g || m.emb.b.g) {
+      m.emb.backward(F[t], da, nullptr, pr);
+    }
   }
   if (!m.multimer) return;
   // the stacked weights' gradient back into the eight, the nine biases', the query's
-  real* dw = dWcat;
-  for (int k = 0; k < 8; ++k) { add(m.w[k].g, dw, (size_t)TMPL_ROWS[k] * m.C); dw += (size_t)TMPL_ROWS[k] * m.C; colSum(m.b[k].g, dq, pr, m.C); }
+  if (dWcat) {
+    real* dw = dWcat;
+    for (int k = 0; k < 8; ++k) {
+      if (m.w[k].g) add(m.w[k].g, dw, (size_t)TMPL_ROWS[k] * m.C);
+      dw += (size_t)TMPL_ROWS[k] * m.C;
+      if (m.b[k].g) colSum(m.b[k].g, dq, pr, m.C);
+    }
+  }
   real* dqn = ARENA.get(pr * m.Cz); m.w8.backward(s.qn, dq, dqn, pr);
   lnBackward(m.qln, s.lq, dqn, dpair, pr, true);
 }

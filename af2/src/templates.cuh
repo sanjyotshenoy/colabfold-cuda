@@ -33,7 +33,8 @@ __global__ void templatePairInputK(const int* __restrict__ tAatype, const float*
                                    const float* __restrict__ w0, const float* __restrict__ w1, const float* __restrict__ w2,
                                    const float* __restrict__ w3, const float* __restrict__ w4, const float* __restrict__ w5,
                                    const float* __restrict__ w6, const float* __restrict__ w7, const float* __restrict__ bsum,
-                                   const float* __restrict__ qterm, float* __restrict__ act, int L, int C) {
+                                   const float* __restrict__ qterm, float* __restrict__ act, int L, int C,
+                                   const int* __restrict__ asym = nullptr) {
   __shared__ float sw[6][64];
   if (threadIdx.x < 64) {
     int c = threadIdx.x;
@@ -45,9 +46,10 @@ __global__ void templatePairInputK(const int* __restrict__ tAatype, const float*
   int lane = threadIdx.x & 31;
   if (ij >= (size_t)L * L) return;
   int i = (int)(ij / L), j = (int)(ij % L);
+  float sameChain = (!asym || asym[i] == asym[j]) ? 1.f : 0.f;
   int rawAi = tAatype[i], rawAj = tAatype[j];
   int pi = rawAi == 7 ? 1 : 3, pj = rawAj == 7 ? 1 : 3;
-  float pb2d = tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj];
+  float pb2d = tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj] * sameChain;
   float d2 = 0.f;
   for (int k = 0; k < 3; ++k) { float d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k]; d2 += d * d; }
   int dbin = -1;
@@ -64,7 +66,7 @@ __global__ void templatePairInputK(const int* __restrict__ tAatype, const float*
   float d[3] = {tj[0] - ti[0], tj[1] - ti[1], tj[2] - ti[2]}, v[3];
   for (int a = 0; a < 3; ++a) v[a] = Ri[a] * d[0] + Ri[3 + a] * d[1] + Ri[6 + a] * d[2];     // R_i^T (CA_j - CA_i)
   float nv = rsqrtf(fmaxf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2], 1e-12f));
-  float bb = sqrtf(bbMask[i] * bbMask[j]);
+  float bb = sqrtf(bbMask[i] * bbMask[j]) * sameChain;
   float f1 = v[0] * nv * bb, f2 = v[1] * nv * bb, f3 = v[2] * nv * bb;
   int ai = min(max(rawAi, 0), 21), aj = min(max(rawAj, 0), 21);
 #pragma unroll
@@ -135,10 +137,11 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
   float* frames = scratch<float>("tmpl.frames", (size_t)L * 12);
   float* bbMask = scratch<float>("tmpl.bbm", L);
   auto w = [&](int k) { return P(S + "template_pair_embedding_" + std::to_string(k) + "/weights"); };
+  const int* asymMask = M.flag("meta/mask_template_interchain") ? Idev("asym_id") : nullptr;
   for (int k = 0; k < T; ++k) {
     templateFramesK<<<blocks(L), 256, 0, STREAM>>>(tPos + (size_t)k * L * 37 * 3, tMask + (size_t)k * L * 37, frames, bbMask, L);
     templatePairInputK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(tAatype + (size_t)k * L, tPos + (size_t)k * L * 37 * 3,
-      tMask + (size_t)k * L * 37, frames, bbMask, w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), bsum, qterm, act, L, C);
+      tMask + (size_t)k * L * 37, frames, bbMask, w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), bsum, qterm, act, L, C, asymMask);
     int nb = (int)dimW(IT + "pair_transition/transition1/weights", 0);
     for (int b = 0; b < nb; ++b) {
       triangleMultiplication(act, pairMask, L, C, IT, b, true, pairOnes);

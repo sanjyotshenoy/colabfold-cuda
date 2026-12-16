@@ -47,6 +47,8 @@ struct EmbedInputs {
   const int* extraMsa; const real *hasDel, *delVal;   // [E, L]
   const real *prevRow, *prevPair, *prevPos;    // [L, C], [L, L, Cz], [L, 37, 3]
   int L, N, E;
+  const real* targetFeat = nullptr;            // optional continuous [L, 21] (BindCraft2 soft/padded seq)
+  const int* offset = nullptr;                 // optional explicit [L, L] signed residue offset (cyclic/breaks)
 };
 __device__ inline int clipAa(int a) { return a < 0 ? 0 : a > 20 ? 20 : a; }
 // the pair's per-(i, j) row indices: the dgram bin (or -1) and the relative encoding's rows
@@ -60,8 +62,9 @@ __device__ inline void pairRows(const EmbedInputs& in, int i, int j, bool multim
     real lower = lo * lo, upper = b + 1 < 15 ? hi * hi : (real)1e8;
     if (d2 > lower && d2 < upper) bin = b;
   }
-  int off = in.ri[i] - in.ri[j], clipped = min(max(off + 32, 0), 64);
-  r0 = in.asym[i] == in.asym[j] ? clipped : multimer ? 65 : in.asym[i] > in.asym[j] ? 64 : 0;
+  int off = in.offset ? in.offset[(size_t)i * in.L + j] : (in.ri[i] - in.ri[j]);
+  int clipped = min(max(off + 32, 0), 64);
+  r0 = in.asym[i] == in.asym[j] ? clipped : multimer ? 65 : in.offset ? clipped : in.asym[i] > in.asym[j] ? 64 : 0;
   r1 = r2 = -1;
   if (multimer) {
     bool same = in.entity[i] == in.entity[j];
@@ -78,8 +81,14 @@ __global__ void embedPairK(EmbedInputs in, const real* left, const real* leftB, 
   if (t >= (size_t)L * L * Cz) return;
   int c = t % Cz; size_t ij = t / Cz; int i = ij / L, j = ij % L;
   int bin, r0, r1, r2; pairRows(in, i, j, multimer, bin, r0, r1, r2);
-  int ai = clipAa(in.aatype[i]), aj = clipAa(in.aatype[j]);
-  real v = left[ai * Cz + c] + leftB[c] + right[aj * Cz + c] + rightB[c];
+  real v = 0;
+  if (in.targetFeat) {
+    // left/right are pre-projected [L, Cz] activations when continuous targetFeat is supplied
+    v = left[(size_t)i * Cz + c] + right[(size_t)j * Cz + c];
+  } else {
+    int ai = clipAa(in.aatype[i]), aj = clipAa(in.aatype[j]);
+    v = left[ai * Cz + c] + leftB[c] + right[aj * Cz + c] + rightB[c];
+  }
   v += (bin >= 0 ? dg[bin * Cz + c] : 0) + dgB[c];
   v += prevLn[t];
   v += relW[r0 * Cz + c] + (r1 >= 0 ? relW[r1 * Cz + c] : 0) + (r2 >= 0 ? relW[r2 * Cz + c] : 0) + relB[c];
@@ -130,6 +139,15 @@ __global__ void msaAddBwdK(const int* aatype, const real* d, real* gW, real* gB,
   }
   if (gB) gB[c] += s;   // (frozen weights: null)
 }
+// msa += oneDAct[i] (+ LN(prev row) on row 0) when continuous targetFeat is provided
+__global__ void msaAddContK(real* msa, const real* oneDAct, const real* prevLn, size_t rows, int L, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * C) return;
+  int c = t % C, i = t / C % L;
+  real v = oneDAct[(size_t)i * C + c];
+  if (t < (size_t)L * C) v += prevLn[t];
+  msa[t] += v;
+}
 // [one-hot(23) | has_deletion | deletion_value] per extra row
 __global__ void extraFeatK(const int* codes, const real* hasDel, const real* delVal, real* f, size_t rows) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -143,10 +161,29 @@ inline EmbedSave embedForward(Embedder& e, const EmbedInputs& in, real* msa, rea
   const int L = in.L; const size_t rows = (size_t)in.N * L, pairs = (size_t)L * L;
   e.msa.forward(in.msaFeat, msa, rows);
   s.prevRowLn = ARENA.get((size_t)L * e.C); s.lr = lnForward(e.prevRow, in.prevRow, s.prevRowLn, L);
-  msaAddK<<<blocks(rows * e.C), 256, 0, STREAM>>>(msa, in.aatype, e.oneD.w.w, e.oneD.b.w, s.prevRowLn, rows, L, e.C);
+  if (in.targetFeat) {
+    Scratch sc;
+    real* oneDAct = ARENA.get((size_t)L * e.C);
+    e.oneD.forward(in.targetFeat, oneDAct, L);
+    msaAddContK<<<blocks(rows * e.C), 256, 0, STREAM>>>(msa, oneDAct, s.prevRowLn, rows, L, e.C);
+  } else {
+    msaAddK<<<blocks(rows * e.C), 256, 0, STREAM>>>(msa, in.aatype, e.oneD.w.w, e.oneD.b.w, s.prevRowLn, rows, L, e.C);
+  }
   s.prevPairLn = ARENA.get(pairs * e.Cz); s.lp = lnForward(e.prevPair, in.prevPair, s.prevPairLn, pairs);
-  embedPairK<<<blocks(pairs * e.Cz), 256, 0, STREAM>>>(in, e.left.w, e.leftB.w, e.right.w, e.rightB.w, e.dg.w, e.dgB.w, e.relW.w,
-                                                       e.relB.w, s.prevPairLn, pair, e.Cz, e.multimer);
+  if (in.targetFeat) {
+    Scratch sc;
+    Linear lLin{}; lLin.w = e.left; lLin.b = e.leftB; lLin.K = 21; lLin.N = e.Cz; lLin.hasBias = true;
+    Linear rLin{}; rLin.w = e.right; rLin.b = e.rightB; rLin.K = 21; rLin.N = e.Cz; rLin.hasBias = true;
+    real* leftAct = ARENA.get((size_t)L * e.Cz);
+    real* rightAct = ARENA.get((size_t)L * e.Cz);
+    lLin.forward(in.targetFeat, leftAct, L);
+    rLin.forward(in.targetFeat, rightAct, L);
+    embedPairK<<<blocks(pairs * e.Cz), 256, 0, STREAM>>>(in, leftAct, nullptr, rightAct, nullptr, e.dg.w, e.dgB.w, e.relW.w,
+                                                         e.relB.w, s.prevPairLn, pair, e.Cz, e.multimer);
+  } else {
+    embedPairK<<<blocks(pairs * e.Cz), 256, 0, STREAM>>>(in, e.left.w, e.leftB.w, e.right.w, e.rightB.w, e.dg.w, e.dgB.w, e.relW.w,
+                                                         e.relB.w, s.prevPairLn, pair, e.Cz, e.multimer);
+  }
   if (extra && in.E > 0) {
     const size_t er = (size_t)in.E * L;
     s.extraFeat = ARENA.get(er * 25);
@@ -170,6 +207,55 @@ inline void embedBackward(Embedder& e, const EmbedInputs& in, const EmbedSave& s
     real* t = ARENA.get(pairs * e.Cz); lnBackward(e.prevPair, s.lp, dpair, t, pairs, false);
   }
   if (dextra && in.E > 0) e.extra.backward(s.extraFeat, dextra, nullptr, (size_t)in.E * L);
+}
+
+// Sum dmsa [N, L, C] over N rows -> dOneD [L, C]
+__global__ void sumMsaRowsK(const real* dmsa, real* dOneD, int N, int L, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)L * C) return;
+  int i = (int)(t / C), c = (int)(t % C);
+  real s = 0;
+  for (int r = 0; r < N; ++r) s += dmsa[((size_t)r * L + i) * C + c];
+  dOneD[t] = s;
+}
+// Reduce dpair [L, L, Cz] along j -> dLeft [L, Cz] and along i -> dRight [L, Cz]
+__global__ void sumPairLeftRightK(const real* dpair, real* dLeft, real* dRight, int L, int Cz) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)L * Cz) return;
+  int idx = (int)(t / Cz), c = (int)(t % Cz);
+  real sL = 0, sR = 0;
+  for (int k = 0; k < L; ++k) {
+    sL += dpair[((size_t)idx * L + k) * Cz + c];
+    sR += dpair[((size_t)k * L + idx) * Cz + c];
+  }
+  dLeft[t] = sL;
+  dRight[t] = sR;
+}
+// Frozen-weight input backward for continuous targetFeat [L, 21] and msaFeat [N, L, 49].
+// Writes dMsaFeat [N, L, 49] and dTargetFeat [L, 21] (both may be null).
+inline void embedBackwardInputs(Embedder& e, const EmbedInputs& in, const real* dmsa, const real* dpair,
+                                real* dMsaFeat, real* dTargetFeat) {
+  Scratch scratch;
+  const int L = in.L;
+  const size_t rows = (size_t)in.N * L;
+  if (dTargetFeat) GK(cudaMemsetAsync(dTargetFeat, 0, (size_t)L * 21 * sizeof(real), STREAM));
+  if (dmsa) {
+    if (dMsaFeat) e.msa.backward(in.msaFeat, dmsa, dMsaFeat, rows, false);
+    if (dTargetFeat && in.targetFeat) {
+      real* dOneD = ARENA.get((size_t)L * e.C);
+      sumMsaRowsK<<<blocks((size_t)L * e.C), 256, 0, STREAM>>>(dmsa, dOneD, in.N, L, e.C);
+      e.oneD.backward(in.targetFeat, dOneD, dTargetFeat, L, true);
+    }
+  }
+  if (dpair && dTargetFeat && in.targetFeat) {
+    real* dLeft = ARENA.get((size_t)L * e.Cz);
+    real* dRight = ARENA.get((size_t)L * e.Cz);
+    sumPairLeftRightK<<<blocks((size_t)L * e.Cz), 256, 0, STREAM>>>(dpair, dLeft, dRight, L, e.Cz);
+    Linear lLin{}; lLin.w = e.left; lLin.b = e.leftB; lLin.K = 21; lLin.N = e.Cz; lLin.hasBias = true;
+    Linear rLin{}; rLin.w = e.right; rLin.b = e.rightB; rLin.K = 21; rLin.N = e.Cz; rLin.hasBias = true;
+    lLin.backward(in.targetFeat, dLeft, dTargetFeat, L, true);
+    rLin.backward(in.targetFeat, dRight, dTargetFeat, L, true);
+  }
 }
 
 // ---------------------------------------------------------------- the heads

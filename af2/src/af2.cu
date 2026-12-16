@@ -436,7 +436,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   std::vector<double> passReference; double passCentre[3] = {};
   // every pass of a real fold is tapped: its line of stats is printed as it lands (mean pLDDT, pTM, ipTM, and how
   // far the structure moved - caPairChange, the early stop's measure), and with --frames its files are written
-  const bool tapPasses = !warm, writeFrames = !FRAMES_DIR.empty();
+  const bool rawBinaryOnly = RAW_CONFIDENCES && out.size() > 4 && out.substr(out.size() - 4) == ".raw";
+  const bool tapPasses = !warm && !rawBinaryOnly, writeFrames = !FRAMES_DIR.empty();
   const bool tapContacts = writeFrames && M.has("w/distogram_head/half_logits/weights");
   const float* mask37 = M.f("c/atom37_mask");
   std::vector<float> passMask = warm ? std::vector<float>() : std::vector<float>(M.f("seq_mask"), M.f("seq_mask") + L);
@@ -749,6 +750,28 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   }
   if (profile) prof::stop(30);
   std::vector<float> pl = download(plddtLogits, (size_t)L * 50);
+  if (rawBinaryOnly) {
+    if (AF2_TIGHT || paeLogits == nullptr) {
+      fprintf(stderr, "--raw-confidences (.raw) needs the PAE head's logits whole\n");
+      release();
+      return 1;
+    }
+    const std::string stem = out.substr(0, out.size() - 4);
+    const std::vector<float> pos = download(so.pos37, (size_t)L * 37 * 3);
+    const std::vector<float> logits = download(paeLogits, pairs * 64);
+    FILE* pf = openOut(stem + "_pos37.f32", "wb");
+    fwrite(pos.data(), 4, pos.size(), pf);
+    fclose(pf);
+    FILE* plf = openOut(stem + "_plddt_logits.f32", "wb");
+    fwrite(pl.data(), 4, pl.size(), plf);
+    fclose(plf);
+    FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
+    fwrite(logits.data(), 4, logits.size(), lf);
+    fclose(lf);
+    printf("raw -> %s  (%d passes, %.1f ms)\n", stem.c_str(), ran, foldMs);
+    release();
+    return 0;
+  }
   std::vector<float> centres(50); for (int b = 0; b < 50; ++b) centres[b] = (b + 0.5f) * 2.f;
   std::vector<float> plddt = expectation(pl, L, 50, centres);
   std::vector<int> asym(L); CK(cudaMemcpy(asym.data(), Idev("asym_id"), L * 4, cudaMemcpyDeviceToHost));
