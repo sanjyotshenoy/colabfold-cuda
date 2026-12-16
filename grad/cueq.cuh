@@ -208,10 +208,17 @@ inline bool initLib() {
 
 inline bool enabled() {
   const char* e = std::getenv("BC2_USE_CUEQ");
-  if (e && e[0] != '\0') {
+  const bool explicitSet = (e && e[0] != '\0');
+  if (explicitSet) {
     if (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "False") == 0) return false;
   }
-  return initLib();
+  if (!initLib()) return false;
+  if (explicitSet) return true;
+  // Auto default: enable cuEquivariance on Ampere/Ada (sm_8x) where it speeds up L in [384..1024] by ~10%.
+  // On Hopper (sm_90) and Blackwell (sm_120), native grad::flash avoids QKV head pack/unpack overhead and
+  // outperforms libcue_ops.so (+9.6%..+12.0% on H200 and +0.8% on RTX PRO 6000 at L=457); users can still
+  // opt in explicitly via BC2_USE_CUEQ=1.
+  return libState().ccMajor == 8;
 }
 
 inline bool sm120Ready() {
