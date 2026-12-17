@@ -145,6 +145,62 @@ using RunFmhaBwdSm120V2ForDtypeFn = void (*)(Datatype dtype,
                                              float bmm_scale,
                                              void* stream);
 
+// cuEquivariance >= 0.14.0 direct templated sm_120 ABI with independent 5D strides per operand.
+struct Sm120Strides {
+  int64_t strides[5];
+};
+
+using RunFmhaSm120DirectFn = void (*)(__nv_bfloat16* q_ptr,
+                                      __nv_bfloat16* k_ptr,
+                                      __nv_bfloat16* v_ptr,
+                                      __nv_bfloat16* o_ptr,
+                                      bool* mask_bias_ptr,
+                                      int* actual_s_kv_ptr,
+                                      __nv_bfloat16* triangle_bias_ptr,
+                                      float* softmax_lse_ptr,
+                                      float* softmax_max_ptr,
+                                      uint32_t B,
+                                      uint32_t I,
+                                      uint32_t H,
+                                      uint32_t S_qo,
+                                      uint32_t S_kv,
+                                      uint32_t D,
+                                      const Sm120Strides& q_strides,
+                                      const Sm120Strides& k_strides,
+                                      const Sm120Strides& v_strides,
+                                      const Sm120Strides& o_strides,
+                                      float bmm_scale,
+                                      void* stream);
+
+using RunFmhaBwdSm120DirectFn = void (*)(__nv_bfloat16* do_ptr,
+                                         __nv_bfloat16* o_ptr,
+                                         float* softmax_lse_ptr,
+                                         __nv_bfloat16* q_ptr,
+                                         __nv_bfloat16* k_ptr,
+                                         __nv_bfloat16* v_ptr,
+                                         bool* mask_bias_ptr,
+                                         int* actual_s_kv_ptr,
+                                         __nv_bfloat16* triangle_bias_ptr,
+                                         __nv_bfloat16* dq_ptr,
+                                         __nv_bfloat16* dk_ptr,
+                                         __nv_bfloat16* dv_ptr,
+                                         float* triangle_dbias_ptr,
+                                         float* do_o_dot_ptr,
+                                         float* dq_fp32_buf_ptr,
+                                         uint32_t B,
+                                         uint32_t I,
+                                         uint32_t H,
+                                         uint32_t S_qo,
+                                         uint32_t S_kv,
+                                         uint32_t D,
+                                         const Sm120Strides& q_strides,
+                                         const Sm120Strides& k_strides,
+                                         const Sm120Strides& v_strides,
+                                         const Sm120Strides& o_strides,
+                                         const Sm120Strides& do_strides,
+                                         float bmm_scale,
+                                         void* stream);
+
 struct Lib {
   void* handle = nullptr;
   RunFmhaForDtypeFn fwd = nullptr;
@@ -152,6 +208,8 @@ struct Lib {
   RunFmhaSm120ForDtypeFn fwdSm120 = nullptr;
   RunFmhaBwdSm120ForDtypeFn bwdSm120 = nullptr;
   RunFmhaBwdSm120V2ForDtypeFn bwdSm120V2 = nullptr;
+  RunFmhaSm120DirectFn fwdSm120Direct = nullptr;
+  RunFmhaBwdSm120DirectFn bwdSm120Direct = nullptr;
   int ccMajor = 0;
   int ccMinor = 0;
   bool tried = false;
@@ -201,6 +259,10 @@ inline bool initLib() {
       dlsym(st.handle, "_ZN10cudnn_fmha28run_fmha_bwd_sm120_for_dtypeENS_8DatatypeEPvS1_PfS1_S1_S1_PbPiS1_S1_S1_S1_S2_S2_jjjjjjPKmS6_fS1_"));
   st.bwdSm120 = reinterpret_cast<RunFmhaBwdSm120ForDtypeFn>(
       dlsym(st.handle, "_ZN10cudnn_fmha28run_fmha_bwd_sm120_for_dtypeENS_8DatatypeEPvS1_PfS1_S1_S1_PbPiS1_S1_S1_S1_S2_S2_jjjjjjfS1_"));
+  st.fwdSm120Direct = reinterpret_cast<RunFmhaSm120DirectFn>(
+      dlsym(st.handle, "_ZN10cudnn_fmha14run_fmha_sm120I13__nv_bfloat16EEvPT_S3_S3_S3_PbPiS3_PfS6_jjjjjjRKNS_9strides_tES9_S9_S9_fPv"));
+  st.bwdSm120Direct = reinterpret_cast<RunFmhaBwdSm120DirectFn>(
+      dlsym(st.handle, "_ZN10cudnn_fmha18run_fmha_bwd_sm120I13__nv_bfloat16EEvPT_S3_PfS3_S3_S3_PbPiS3_S3_S3_S3_S4_S4_S4_jjjjjjRKNS_9strides_tES9_S9_S9_S9_fPv"));
 
   st.available = (st.fwd != nullptr && st.bwd != nullptr);
   return st.available;
@@ -253,6 +315,22 @@ inline int minB() {
     if (v >= 0) return v;
   }
   return 16;
+}
+
+inline int activeModeFor(int L, bool deterministic) {
+  if (deterministic || !enabled()) return 0;
+  if (L < minL() || L > maxL()) return 0;
+  const Lib& st = libState();
+  if (st.ccMajor == 12) {
+    if (!(st.ccMinor == 0 && st.fwdSm120 != nullptr &&
+          (st.bwdSm120V2 != nullptr || st.bwdSm120 != nullptr) && (L % 8 == 0))) {
+      return 0;
+    }
+    const char* dirEnv = std::getenv("BC2_CUEQ_SM120_DIRECT");
+    const bool allowDirect = (dirEnv && dirEnv[0] == '1');
+    if (allowDirect && st.fwdSm120Direct != nullptr && st.bwdSm120Direct != nullptr) return 2;
+  }
+  return 1;
 }
 
 inline bool useSm120(const Sdpa& a) {
@@ -419,6 +497,18 @@ inline bool forwardBf(const Sdpa& a, const bf* qkvg, int P, bf* o, float* lse) {
   if (useSm120(a)) {
     const size_t nBias = (size_t)B_outer * H * Q * Q;
     bf* biasBf = toBf(a.bias[0].p, nBias);
+    const char* dirEnv = std::getenv("BC2_CUEQ_SM120_DIRECT");
+    const bool allowDirect = (dirEnv && dirEnv[0] == '1');
+    const int HD = H * D;
+    if (allowDirect && st.fwdSm120Direct != nullptr && (HD % 8 == 0)) {
+      const Sm120Strides qkvSt{{(int64_t)I_inner * Q * P, (int64_t)Q * P, (int64_t)D, (int64_t)P, 1ll}};
+      const Sm120Strides oSt{{(int64_t)I_inner * Q * HD, (int64_t)Q * HD, (int64_t)D, (int64_t)HD, 1ll}};
+      auto* qPtr = const_cast<__nv_bfloat16*>(qkvg);
+      st.fwdSm120Direct(qPtr, qPtr + HD, qPtr + 2 * HD, o, maskBool, nullptr, biasBf, lsePtr, maxPtr,
+                        B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q, (uint32_t)D,
+                        qkvSt, qkvSt, qkvSt, oSt, a.scale, (void*)STREAM);
+      return true;
+    }
     bf* qh = bfGet(elems);
     bf* kh = bfGet(elems);
     bf* vh = bfGet(elems);
@@ -468,6 +558,65 @@ inline bool backwardBf(const Sdpa& a, const bf* qkvg, int P, const bf* dO, const
   const size_t nBias = (size_t)B_outer * H * Q * Q;
 
   bool* maskBool = buildBoolMask(a.keyMask, (size_t)B * Q);
+  float* doODot = ARENA.get(bhq);
+  float* dbiasTmp = ARENA.zeros(nBias);
+  const Lib& st = libState();
+
+  if (useSm120(a)) {
+    bf* biasBf = toBf(a.bias[0].p, nBias);
+    const char* dirEnv = std::getenv("BC2_CUEQ_SM120_DIRECT");
+    const bool allowDirect = (dirEnv && dirEnv[0] == '1');
+    const int HD = H * D;
+    if (allowDirect && st.bwdSm120Direct != nullptr && (HD % 8 == 0)) {
+      const Sm120Strides qkvSt{{(int64_t)I_inner * Q * P, (int64_t)Q * P, (int64_t)D, (int64_t)P, 1ll}};
+      const Sm120Strides oSt{{(int64_t)I_inner * Q * HD, (int64_t)Q * HD, (int64_t)D, (int64_t)HD, 1ll}};
+      auto* qPtr = const_cast<__nv_bfloat16*>(qkvg);
+      st.bwdSm120Direct(const_cast<__nv_bfloat16*>(dO), const_cast<__nv_bfloat16*>(o),
+                        const_cast<float*>(lse), qPtr, qPtr + HD, qPtr + 2 * HD,
+                        maskBool, nullptr, biasBf, dqb, dqb + HD, dqb + 2 * HD,
+                        dbiasTmp, doODot, nullptr,
+                        B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q, (uint32_t)D,
+                        qkvSt, qkvSt, qkvSt, oSt, oSt, a.scale, (void*)STREAM);
+      if (a.bias[0].grad) {
+        add3(a.bias[0].grad, a.bias[0].grad, dbiasTmp, nBias);
+      }
+      return true;
+    }
+    bf* qh = bfGet(elems);
+    bf* kh = bfGet(elems);
+    bf* vh = bfGet(elems);
+    bf* doh = bfGet(elems);
+    bf* oh = bfGet(elems);
+    packBwdToHeadsBf8K<<<blocks(elems / 8), 256, 0, STREAM>>>(
+        reinterpret_cast<const uint4*>(qkvg), reinterpret_cast<const uint4*>(dO),
+        reinterpret_cast<const uint4*>(o), reinterpret_cast<uint4*>(qh),
+        reinterpret_cast<uint4*>(kh), reinterpret_cast<uint4*>(vh),
+        reinterpret_cast<uint4*>(doh), reinterpret_cast<uint4*>(oh), B, Q, H, D / 8, P / 8);
+    bf* dqh = bfGet(elems);
+    bf* dkh = bfGet(elems);
+    bf* dvh = bfGet(elems);
+    if (st.bwdSm120V2 != nullptr) {
+      const uint64_t canon[5] = {
+          (uint64_t)I_inner * H * Q * D, (uint64_t)H * Q * D, (uint64_t)Q * D, (uint64_t)D, 1ull};
+      st.bwdSm120V2(Datatype::kBFloat16, doh, oh, const_cast<float*>(lse), qh, kh, vh,
+                    maskBool, nullptr, biasBf, dqh, dkh, dvh, dbiasTmp, doODot,
+                    B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q, (uint32_t)D,
+                    canon, canon, a.scale, (void*)STREAM);
+    } else {
+      st.bwdSm120(Datatype::kBFloat16, doh, oh, const_cast<float*>(lse), qh, kh, vh,
+                  maskBool, nullptr, biasBf, dqh, dkh, dvh, dbiasTmp, doODot,
+                  B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q, (uint32_t)D,
+                  a.scale, (void*)STREAM);
+    }
+    if (a.bias[0].grad) {
+      add3(a.bias[0].grad, a.bias[0].grad, dbiasTmp, nBias);
+    }
+    unpackDqkvFromHeadsBf8K<<<blocks(elems / 8), 256, 0, STREAM>>>(
+        reinterpret_cast<const uint4*>(dqh), reinterpret_cast<const uint4*>(dkh),
+        reinterpret_cast<const uint4*>(dvh), reinterpret_cast<uint4*>(dqb), B, Q, H, D / 8, P / 8);
+    return true;
+  }
+
   bf* qh = bfGet(elems);
   bf* kh = bfGet(elems);
   bf* vh = bfGet(elems);
@@ -482,32 +631,11 @@ inline bool backwardBf(const Sdpa& a, const bf* qkvg, int P, const bf* dO, const
   bf* dqh = bfGet(elems);
   bf* dkh = bfGet(elems);
   bf* dvh = bfGet(elems);
-  float* doODot = ARENA.get(bhq);
-  float* dbiasTmp = ARENA.zeros(nBias);
-  const Lib& st = libState();
-
-  if (useSm120(a)) {
-    bf* biasBf = toBf(a.bias[0].p, nBias);
-    if (st.bwdSm120V2 != nullptr) {
-      const uint64_t canon[5] = {
-          (uint64_t)I_inner * H * Q * D, (uint64_t)H * Q * D, (uint64_t)Q * D, (uint64_t)D, 1ull};
-      st.bwdSm120V2(Datatype::kBFloat16, doh, oh, const_cast<float*>(lse), qh, kh, vh,
-                    maskBool, nullptr, biasBf, dqh, dkh, dvh, dbiasTmp, doODot,
-                    B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q, (uint32_t)D,
-                    canon, canon, a.scale, (void*)STREAM);
-    } else {
-      st.bwdSm120(Datatype::kBFloat16, doh, oh, const_cast<float*>(lse), qh, kh, vh,
-                  maskBool, nullptr, biasBf, dqh, dkh, dvh, dbiasTmp, doODot,
-                  B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q, (uint32_t)D,
-                  a.scale, (void*)STREAM);
-    }
-  } else {
-    float* dqFp32Buf = ARENA.get(elems);
-    st.bwd(Datatype::kBFloat16, doh, oh, const_cast<float*>(lse), qh, kh, vh,
-           maskBool, const_cast<float*>(a.bias[0].p), dqh, dkh, dvh, dbiasTmp,
-           doODot, dqFp32Buf, B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q,
-           (uint32_t)D, a.scale, false, (void*)STREAM, /*zero_init_dbias_dq_buf=*/true);
-  }
+  float* dqFp32Buf = ARENA.get(elems);
+  st.bwd(Datatype::kBFloat16, doh, oh, const_cast<float*>(lse), qh, kh, vh,
+         maskBool, const_cast<float*>(a.bias[0].p), dqh, dkh, dvh, dbiasTmp,
+         doODot, dqFp32Buf, B_outer, I_inner, (uint32_t)H, (uint32_t)Q, (uint32_t)Q,
+         (uint32_t)D, a.scale, false, (void*)STREAM, /*zero_init_dbias_dq_buf=*/true);
 
   if (a.bias[0].grad) {
     add3(a.bias[0].grad, a.bias[0].grad, dbiasTmp, nBias);

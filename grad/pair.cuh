@@ -172,13 +172,14 @@ __global__ void triPrepBfK(bf* __restrict__ pre, const real* __restrict__ mask, 
 }
 // mergeGateBwdTBf reading proj, gate and writing their gradients at row stride P: a 32-row x 64-column tile, the
 // channel-major read coalesced along rows, the row-major side a column pair (bf162) a thread
+template <bool BIAS_GRAD = true>
 __global__ void mergeGateBwdLdBfK(const bf* __restrict__ dab, const bf* __restrict__ ab, const bf* __restrict__ gs,
                                   int GS, const real* __restrict__ mask, bf* __restrict__ dpre, size_t rows, int I2,
                                   int P, bool inter, float* __restrict__ gProj, float* __restrict__ gGate,
                                   unsigned long long* fxP = nullptr, unsigned long long* fxG = nullptr,
                                   int batch = 1) {
   __shared__ float tile[32][65], tab[32][65];
-  __shared__ float4 part[8][32];
+  __shared__ float4 part[BIAS_GRAD ? 8 : 1][BIAS_GRAD ? 32 : 1];
   const int bat = (int)blockIdx.z;
   const size_t batRowOff = (size_t)bat * rows;
   const size_t r0 = (size_t)blockIdx.x * 32;
@@ -207,9 +208,12 @@ __global__ void mergeGateBwdLdBfK(const bf* __restrict__ dab, const bf* __restri
       const __nv_bfloat162 g = __floats2bfloat162_rn(d0 * a0 * (1.f - sg.x), d1 * a1 * (1.f - sg.y));
       *reinterpret_cast<__nv_bfloat162*>(dpre + i) = a;
       *reinterpret_cast<__nv_bfloat162*>(dpre + i + I2) = g;
-      const float2 af = __bfloat1622float2(a), gf = __bfloat1622float2(g);
-      acc.x += af.x; acc.y += af.y; acc.z += gf.x; acc.w += gf.y;
+      if constexpr (BIAS_GRAD) {
+        const float2 af = __bfloat1622float2(a), gf = __bfloat1622float2(g);
+        acc.x += af.x; acc.y += af.y; acc.z += gf.x; acc.w += gf.y;
+      }
     }
+  if constexpr (!BIAS_GRAD) return;
   if (!gProj && !gGate) return;
   part[ty][tx] = acc;
   __syncthreads();
@@ -221,12 +225,17 @@ __global__ void mergeGateBwdLdBfK(const bf* __restrict__ dab, const bf* __restri
 // out = pre_out * og, og at row stride P: dpre_out = dy og (contiguous), d og_pre = dy pre_out og (1 - og) at P
 // outGateBwdLdBfK on a bf16 dy, eight columns a thread (C, P multiples of 8, C / 8 dividing 256, pointers 16-byte
 // aligned): a block's 256 / (C / 8) row groups, its gating sums through shared memory
+template <bool BIAS_GRAD = true>
 __global__ void outGateBwdLdBf8K(const uint4* __restrict__ dy, const uint4* __restrict__ a, const uint4* __restrict__ og,
                                  uint4* __restrict__ da, uint4* __restrict__ dgl, size_t rows, int C8, int P8,
                                  float* gGating, int G8, unsigned long long* fx = nullptr) {   // (G8: og's row stride, in eights; dgl's is P8)
-  extern __shared__ float gs[];   // [256 / C8][8 C8]
+  extern __shared__ float gs[];   // [256 / C8][8 C8] when BIAS_GRAD; 0 bytes when frozen
   const int c8 = threadIdx.x % C8, rg = threadIdx.x / C8, RG = blockDim.x / C8;
-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc[BIAS_GRAD ? 8 : 1];
+  if constexpr (BIAS_GRAD) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) acc[k] = 0.f;
+  }
   for (size_t r = (size_t)blockIdx.x * RG + rg; r < rows; r += (size_t)gridDim.x * RG) {
     const size_t t = r * C8 + c8, i = r * P8 + c8;
     const uint4 Y = dy[t], A = a[t], S = og[r * G8 + c8];
@@ -240,11 +249,14 @@ __global__ void outGateBwdLdBf8K(const uint4* __restrict__ dy, const uint4* __re
       dw[k] = flash::bf2(y.x * sg.x, y.y * sg.y);
       const __nv_bfloat162 g = __floats2bfloat162_rn(y.x * av.x * sg.x * (1.f - sg.x), y.y * av.y * sg.y * (1.f - sg.y));
       gw[k] = *reinterpret_cast<const uint32_t*>(&g);
-      const float2 gf = __bfloat1622float2(g);
-      acc[2 * k] += gf.x; acc[2 * k + 1] += gf.y;
+      if constexpr (BIAS_GRAD) {
+        const float2 gf = __bfloat1622float2(g);
+        acc[2 * k] += gf.x; acc[2 * k + 1] += gf.y;
+      }
     }
     da[t] = DA; dgl[i] = DG;
   }
+  if constexpr (!BIAS_GRAD) return;
   if (!gGating) return;
 #pragma unroll
   for (int k = 0; k < 8; ++k) gs[rg * 8 * C8 + 8 * c8 + k] = acc[k];
@@ -415,15 +427,123 @@ __global__ void __launch_bounds__(256) triProjK(const bf* __restrict__ xn, const
 }
 template <int KC, int BM>
 inline size_t triProjSmem() { return 2 * (BM * (KC + 8) + 2 * KC * (64 + 8) + 32 * (BM + 8) + BM * (64 + 8)); }
+// Fused channel-major BF16 ccm [batch, 128, pr1] -> transpose + center LayerNorm -> row-major cn, xb, mean, rstd.
+// Bit-exact vs channelsTBf + lnForward(saveBf=true), eliminating the 110 MB FP32 center buffer & cudaMallocAsync.
+__global__ void triCenterLnFwdBf128K(const bf* __restrict__ ccm, const real* __restrict__ g, const real* __restrict__ b,
+                                     bf* __restrict__ cn, bf* __restrict__ xb, real* __restrict__ mean,
+                                     real* __restrict__ rstd, size_t pr1, float eps) {
+  __shared__ float tile[32][129];
+  const int bat = (int)blockIdx.z;
+  const size_t r0 = (size_t)blockIdx.x * 32;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const bf* ccmB = ccm + (size_t)bat * 128 * pr1;
+#pragma unroll
+  for (int step = 0; step < 16; ++step) {
+    const int c = warp + 8 * step;
+    const size_t r = r0 + lane;
+    if (r < pr1) tile[lane][c] = __bfloat162float(ccmB[(size_t)c * pr1 + r]);
+  }
+  __syncthreads();
+  float gg[4], bb[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = lane + 32 * k;
+    gg[k] = g ? g[c] : 1.f;
+    bb[k] = b ? b[c] : 0.f;
+  }
+  for (int rr = warp; rr < 32; rr += 8) {
+    const size_t r = r0 + rr;
+    if (r >= pr1) continue;
+    const size_t gr = (size_t)bat * pr1 + r;
+    float v[4], s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      v[k] = tile[rr][lane + 32 * k];
+      s += v[k];
+    }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    const float mu = s * (1.f / 128.f);
+    float var = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      v[k] -= mu;
+      var += v[k] * v[k];
+    }
+    for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
+    const float rs = rsqrtf(var * (1.f / 128.f) + eps);
+    if (!lane) { mean[gr] = mu; rstd[gr] = rs; }
+    bf* xbr = xb + gr * 128;
+    bf* cnr = cn + gr * 128;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = lane + 32 * k;
+      xbr[c] = __float2bfloat16(v[k]);
+      cnr[c] = __float2bfloat16(v[k] * rs * gg[k] + bb[k]);
+    }
+  }
+}
+
+// Fused frozen center LayerNorm backward + transpose directly into channel-major BF16 dccm [batch, 128, pr1].
+// Bit-exact vs lnBackward + channelsTBf, eliminating the 110 MB FP32 dcenter buffer.
+__global__ void triCenterLnBwdBf128K(const bf* __restrict__ xb, const bf* __restrict__ dcn, const real* __restrict__ g,
+                                     const real* __restrict__ rstd, bf* __restrict__ dccm, size_t pr1) {
+  __shared__ bf tile[32][129];
+  const int bat = (int)blockIdx.z;
+  const size_t r0 = (size_t)blockIdx.x * 32;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float gg[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) gg[k] = g ? g[lane + 32 * k] : 1.f;
+  for (int rr = warp; rr < 32; rr += 8) {
+    const size_t r = r0 + rr;
+    if (r >= pr1) continue;
+    const size_t gr = (size_t)bat * pr1 + r;
+    const float rs = rstd[gr];
+    const bf* xbr = xb + gr * 128;
+    const bf* dcr = dcn + gr * 128;
+    float xh[4], dv[4], s1 = 0.f, s2 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = lane + 32 * k;
+      xh[k] = __bfloat162float(xbr[c]) * rs;
+      dv[k] = __bfloat162float(dcr[c]);
+      const float dh = dv[k] * gg[k];
+      s1 += dh;
+      s2 += dh * xh[k];
+    }
+    for (int o = 16; o; o >>= 1) {
+      s1 += __shfl_xor_sync(~0u, s1, o);
+      s2 += __shfl_xor_sync(~0u, s2, o);
+    }
+    s1 *= (1.f / 128.f);
+    s2 *= (1.f / 128.f);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = lane + 32 * k;
+      tile[rr][c] = __float2bfloat16(rs * (dv[k] * gg[k] - s1 - xh[k] * s2));
+    }
+  }
+  __syncthreads();
+  bf* dccmB = dccm + (size_t)bat * 128 * pr1;
+#pragma unroll
+  for (int step = 0; step < 16; ++step) {
+    const int c = warp + 8 * step;
+    const size_t r = r0 + lane;
+    if (r < pr1) dccmB[(size_t)c * pr1 + r] = tile[lane][c];
+  }
+}
+
 __global__ void gateOutLdBfK(real* y, const bf* a, const bf* g, size_t rows, int C, int P) {   // y = a g[r * P + c]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) y[t] = bfv(a[t]) * bfv(g[(t / C) * P + t % C]);
 }
-// out = r.in + drop(a g[r * P + c]): the output gate, the dropout and the residual link in one pass (gateOutLdBfK then
-// dropAddK's arithmetic), four channels a thread
+// out = r.in + drop(a g[r * P + c]): the output gate, the dropout (table or counter-hash) and the residual link
+// in one pass (gateOutLdBfK then dropoutK + resAdd arithmetic), four channels a thread
 __global__ void gateResid4K(float4* __restrict__ out, const float4* __restrict__ in, const uint2* __restrict__ a,
                             const bf* __restrict__ g, const unsigned char* __restrict__ keep, int A, int B, int C, int P,
-                            bool perRow, float rate) {
+                            bool perRow, float rate, bool hashDrop = false, unsigned long long dropSeed = 0,
+                            const unsigned long long* dropSeedPtr = nullptr, unsigned long long dropSalt = 0,
+                            unsigned long long dropMod = 0, int L = 0) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t * 4 >= (size_t)A * B * C) return;
   const size_t r = t * 4 / C; const int c = (int)(t * 4 % C);
@@ -435,7 +555,21 @@ __global__ void gateResid4K(float4* __restrict__ out, const float4* __restrict__
     const uint32_t x = aw[i >> 1], y = gw[i >> 1];
     v[i] = __uint_as_float(i & 1 ? x & 0xffff0000u : x << 16) * __uint_as_float(i & 1 ? y & 0xffff0000u : y << 16);
   }
-  if (keep) {
+  if (hashDrop) {
+    const size_t per = (size_t)L * L;
+    const size_t bat = r / per, rem = r % per;
+    const int aa = (int)(rem / L), bb = (int)(rem % L);
+    const unsigned long long effSeed =
+        dropSeedPtr ? dropMix64(dropMix64((*dropSeedPtr) ^ dropSalt) * 8ull + dropMod) : dropSeed;
+    const unsigned long long seedB = bat ? dropMix64(effSeed ^ (unsigned long long)bat * 0x517cc1b727220a95ull) : effSeed;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int ci = c + i;
+      const unsigned long long key = perRow ? (unsigned long long)bb * C + ci : ((unsigned long long)aa * C + ci) | (1ull << 62);
+      const float u = (float)(dropMix64(seedB ^ dropMix64(key)) >> 40) * (1.f / 16777216.f);
+      v[i] = (u < rate) ? 0.f : v[i] / (1.f - rate);
+    }
+  } else if (keep) {
     const unsigned kw = *reinterpret_cast<const unsigned*>(keep + dropAt(t * 4, B, C, perRow));
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] = ((kw >> (8 * i)) & 0xff) == 0 ? 0.f : v[i] / (1 - rate);
@@ -482,11 +616,12 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     gateSigCopyBfK<<<blocks(rows * m.C), 256, 0, STREAM>>>(pre + 2 * I2, P, gs + I2, GS, rows, m.C);
     GK(cudaFreeAsync(pre, STREAM));
   }
-  real* center;
-  GK(cudaMallocAsync(&center, rows * m.I * sizeof(real), STREAM));
-  s.center = center;
+  s.center = nullptr;
   bf* cn = bfGet(rows * m.I);
-  {
+  if (m.I == 128) {
+    s.lnC = LnSave{nullptr, ARENA.get(rows), ARENA.get(rows)};
+    bf* xbC = bfGet(rows * 128);
+    s.lnC.xb = xbC;
     Scratch scratch;
     const bf *A = ab, *B = ab + (size_t)batch * m.I * pr1;
     if (m.swapAB) std::swap(A, B);
@@ -495,20 +630,42 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     const float alpha = m.divideByLength ? 1.f / L : 1.f;
     if (m.outgoing) bmmBf(false, true, L, L, L, A, st, B, st, ccm, st, batch * m.I, alpha);
     else bmmBf(true, false, L, L, L, B, st, A, st, ccm, st, batch * m.I, alpha);
-    dim3 g2((unsigned)((pr1 + 31) / 32), (unsigned)((m.I + 31) / 32), (unsigned)batch);
-    channelsTBf<<<g2, b, 0, STREAM>>>(ccm, nullptr, s.center, pr1, m.I, false, 1);
+    dim3 gLn((unsigned)((pr1 + 31) / 32), 1u, (unsigned)batch);
+    triCenterLnFwdBf128K<<<gLn, 256, 0, STREAM>>>(ccm, m.lnCenter.g.w, m.lnCenter.b.w, cn, xbC,
+                                                  s.lnC.mean, s.lnC.rstd, pr1, m.lnCenter.eps);
+  } else {
+    real* center;
+    GK(cudaMallocAsync(&center, rows * m.I * sizeof(real), STREAM));
+    s.center = center;
+    {
+      Scratch scratch;
+      const bf *A = ab, *B = ab + (size_t)batch * m.I * pr1;
+      if (m.swapAB) std::swap(A, B);
+      bf* ccm = bfGet(rows * m.I);
+      const long long st = (long long)L * L;
+      const float alpha = m.divideByLength ? 1.f / L : 1.f;
+      if (m.outgoing) bmmBf(false, true, L, L, L, A, st, B, st, ccm, st, batch * m.I, alpha);
+      else bmmBf(true, false, L, L, L, B, st, A, st, ccm, st, batch * m.I, alpha);
+      dim3 g2((unsigned)((pr1 + 31) / 32), (unsigned)((m.I + 31) / 32), (unsigned)batch);
+      channelsTBf<<<g2, b, 0, STREAM>>>(ccm, nullptr, s.center, pr1, m.I, false, 1);
+    }
+    s.lnC = lnForward(m.lnCenter, s.center, cn, rows, true);
+    GK(cudaFreeAsync(center, STREAM));
+    s.center = nullptr;
   }
-  s.lnC = lnForward(m.lnCenter, s.center, cn, rows, true);
-  GK(cudaFreeAsync(center, STREAM));
-  s.center = nullptr;
   bf* po = bfGet(rows * m.C);
   linearFwdBf(m.out, cn, po, rows);
   if (rs.in && m.C % 4 == 0 && GS % 4 == 0 && ((uintptr_t)out | (uintptr_t)rs.in) % 16 == 0 && (uintptr_t)po % 8 == 0 &&
       (uintptr_t)(gs + I2) % 8 == 0)
     gateResid4K<<<blocks(rows * m.C / 4), 256, 0, STREAM>>>(reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(rs.in),
-        reinterpret_cast<const uint2*>(po), gs + I2, rs.keep, batch * L, L, m.C, GS, rs.perRow, rs.rate);
+        reinterpret_cast<const uint2*>(po), gs + I2, rs.keep, batch * L, L, m.C, GS, rs.perRow, rs.rate,
+        rs.hashDrop, rs.dropSeed, rs.dropSeedPtr, rs.dropSalt, rs.dropMod, L);
   else {
     gateOutLdBfK<<<blocks(rows * m.C), 256, 0, STREAM>>>(out, po, gs + I2, rows, m.C, GS);
+    if (rs.hashDrop) {
+      fprintf(stderr, "triMulForwardBf: hashDrop fallback requires 16-byte aligned C%%4==0 output\n");
+      exit(1);
+    }
     if (rs.in) residAdd(out, rs, out, batch * L, L, m.C);
   }
   s.xn = reinterpret_cast<real*>(xn); s.proj = reinterpret_cast<real*>(gs); s.gate = reinterpret_cast<real*>(const_cast<bf*>(W));
@@ -533,9 +690,16 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   if (sizeof(PD) == 2 && m.C % 8 == 0 && P % 8 == 0 && 256 % (m.C / 8) == 0 && !((uintptr_t)dout & 15) &&
       GS % 8 == 0 && !((uintptr_t)(gs + I2) & 15)) {
     const int C8 = m.C / 8;
-    outGateBwdLdBf8K<<<432, 256, 256 / C8 * m.C * sizeof(float), STREAM>>>(reinterpret_cast<const uint4*>(dout),
-        reinterpret_cast<const uint4*>(po), reinterpret_cast<const uint4*>(gs + I2), reinterpret_cast<uint4*>(dpo),
-        reinterpret_cast<uint4*>(dpre + 2 * I2), rows, C8, P / 8, m.gating.hasBias ? m.gating.b.g : nullptr, GS / 8, fGating.fx());
+    float* gGatingPtr = m.gating.hasBias ? m.gating.b.g : nullptr;
+    if (!gGatingPtr) {
+      outGateBwdLdBf8K<false><<<432, 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(dout),
+          reinterpret_cast<const uint4*>(po), reinterpret_cast<const uint4*>(gs + I2), reinterpret_cast<uint4*>(dpo),
+          reinterpret_cast<uint4*>(dpre + 2 * I2), rows, C8, P / 8, nullptr, GS / 8, nullptr);
+    } else {
+      outGateBwdLdBf8K<true><<<432, 256, 256 / C8 * m.C * sizeof(float), STREAM>>>(reinterpret_cast<const uint4*>(dout),
+          reinterpret_cast<const uint4*>(po), reinterpret_cast<const uint4*>(gs + I2), reinterpret_cast<uint4*>(dpo),
+          reinterpret_cast<uint4*>(dpre + 2 * I2), rows, C8, P / 8, gGatingPtr, GS / 8, fGating.fx());
+    }
   } else {
     const unsigned xb = (m.C + 31) / 32;
     dim3 b8(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
@@ -544,11 +708,18 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   }
   bf* dcn = bfGet(rows * m.I);
   linearBwdBf(m.out, cn, dpo, dcn, rows);
-  real* dcenter = ARENA.get(rows * m.I);
-  lnBackward(m.lnCenter, s.lnC, dcn, dcenter, rows, false);
   bf* dccm = bfGet(rows * m.I);
-  dim3 b(32, 8), g1((unsigned)((pr1 + 31) / 32), (unsigned)((m.I + 31) / 32), (unsigned)batch);
-  channelsTBf<<<g1, b, 0, STREAM>>>(dcenter, nullptr, dccm, pr1, m.I, false, 0);
+  dim3 b(32, 8);
+  if (m.I == 128 && s.lnC.xb != nullptr && m.lnCenter.g.g == nullptr && m.lnCenter.b.g == nullptr) {
+    dim3 gLn((unsigned)((pr1 + 31) / 32), 1u, (unsigned)batch);
+    triCenterLnBwdBf128K<<<gLn, 256, 0, STREAM>>>(static_cast<const bf*>(s.lnC.xb), dcn, m.lnCenter.g.w,
+                                                  s.lnC.rstd, dccm, pr1);
+  } else {
+    real* dcenter = ARENA.get(rows * m.I);
+    lnBackward(m.lnCenter, s.lnC, dcn, dcenter, rows, false);
+    dim3 g1((unsigned)((pr1 + 31) / 32), (unsigned)((m.I + 31) / 32), (unsigned)batch);
+    channelsTBf<<<g1, b, 0, STREAM>>>(dcenter, nullptr, dccm, pr1, m.I, false, 0);
+  }
   bf* dab = bfGet(rows * I2);
   const bf *A = ab, *B = ab + (size_t)batch * m.I * pr1;
   bf *dA = dab, *dB = dab + (size_t)batch * m.I * pr1;
@@ -563,9 +734,15 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
     bmmBf(false, true, L, L, L, A, st, dccm, st, dB, st, batch * m.I, alpha);
   }
   dim3 g2((unsigned)((pr1 + 31) / 32), (unsigned)((I2 + 63) / 64), (unsigned)batch);
-  mergeGateBwdLdBfK<<<g2, b, 0, STREAM>>>(dab, ab, gs, GS, m.masked ? mask : nullptr, dpre, pr1, I2, P, m.interleaved,
-                                          m.proj.hasBias ? m.proj.b.g : nullptr, m.gate.hasBias ? m.gate.b.g : nullptr,
-                                          fProj.fx(), fGate.fx(), batch);
+  float* gProjPtr = m.proj.hasBias ? m.proj.b.g : nullptr;
+  float* gGatePtr = m.gate.hasBias ? m.gate.b.g : nullptr;
+  if (!gProjPtr && !gGatePtr) {
+    mergeGateBwdLdBfK<false><<<g2, b, 0, STREAM>>>(dab, ab, gs, GS, m.masked ? mask : nullptr, dpre, pr1, I2, P,
+                                                   m.interleaved, nullptr, nullptr, nullptr, nullptr, batch);
+  } else {
+    mergeGateBwdLdBfK<true><<<g2, b, 0, STREAM>>>(dab, ab, gs, GS, m.masked ? mask : nullptr, dpre, pr1, I2, P,
+                                                  m.interleaved, gProjPtr, gGatePtr, fProj.fx(), fGate.fx(), batch);
+  }
   fGating.finish(); fProj.finish(); fGate.finish();
   const Linear* roles[3] = {&m.proj, &m.gate, &m.gating};   // (their bias gradients summed in the two kernels above)
   {

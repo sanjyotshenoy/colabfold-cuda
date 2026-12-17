@@ -227,15 +227,43 @@ __global__ void resAddLnFwdRegK(const real* __restrict__ a, const real* __restri
   if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
 }
 
-// Fused transposed residual add + single-pass register LayerNorm:
-//   sumOut[bat, b, a] = base[bat, b, a] + u[bat, a, b];  y[r], xc[r] = LN(sumOut[r])
+__host__ __device__ __forceinline__ unsigned long long dropMix64(unsigned long long x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+struct HashDrop {
+  bool active = false;
+  bool perRow = true;
+  float rate = 0.f;
+  unsigned long long seed = 0;
+  const unsigned long long* seedPtr = nullptr;
+  unsigned long long salt = 0;
+  unsigned long long modId = 0;
+};
+__device__ __forceinline__ unsigned long long hashDropSeedB(const HashDrop& d, size_t bat) {
+  const unsigned long long eff =
+      d.seedPtr ? dropMix64(dropMix64((*d.seedPtr) ^ d.salt) * 8ull + d.modId) : d.seed;
+  return bat ? dropMix64(eff ^ (unsigned long long)bat * 0x517cc1b727220a95ull) : eff;
+}
+__device__ __forceinline__ real applyHashDrop(real x, unsigned long long seedB, int axisIdx, int c, int C,
+                                              bool perRow, float rate) {
+  const unsigned long long key =
+      perRow ? (unsigned long long)axisIdx * C + c : (((unsigned long long)axisIdx * C + c) | (1ull << 62));
+  const float u = (float)(dropMix64(seedB ^ dropMix64(key)) >> 40) * (1.f / 16777216.f);
+  return u < rate ? (real)0 : x / (1 - (real)rate);
+}
+// Fused transposed residual add + single-pass register LayerNorm (+ optional counter-hash dropout on u):
+//   sumOut[bat, b, a] = base[bat, b, a] + drop(u[bat, a, b]);  y[r], xc[r] = LN(sumOut[r])
 // where base/sumOut are [batch, B, A, C] and u is [batch, A, B, C] (rows = batch * B * A).
 template <int N, class Y, class XC = Y>
 __global__ void resSwapAddLnFwdRegK(const real* __restrict__ u, const real* __restrict__ base,
                                     real* __restrict__ sumOut, const real* __restrict__ g,
                                     const real* __restrict__ beta, Y* __restrict__ y,
                                     real* __restrict__ mean, real* __restrict__ rstd,
-                                    int A, int B, int batch, real eps, XC* __restrict__ xc = nullptr) {
+                                    int A, int B, int batch, real eps, XC* __restrict__ xc = nullptr,
+                                    HashDrop drop = {}) {
   constexpr int C = 32 * N;
   const size_t per = (size_t)A * B;
   const size_t rows = (size_t)batch * per;
@@ -248,11 +276,15 @@ __global__ void resSwapAddLnFwdRegK(const real* __restrict__ u, const real* __re
   const real* ur = u + u_row * C;
   const real* br = base + r * C;
   real* sr = sumOut ? sumOut + r * C : nullptr;
+  const unsigned long long seedB = drop.active ? hashDropSeedB(drop, bat) : 0ull;
+  const int dropAxisIdx = drop.perRow ? a_idx : b_idx;
   real xv[N], s = 0;
 #pragma unroll
   for (int k = 0; k < N; ++k) {
     const int c = lane + 32 * k;
-    const real val = br[c] + ur[c];
+    real uv = ur[c];
+    if (drop.active) uv = applyHashDrop(uv, seedB, dropAxisIdx, c, C, drop.perRow, drop.rate);
+    const real val = br[c] + uv;
     if (sr) sr[c] = val;
     xv[k] = val;
     s += val;
@@ -278,6 +310,153 @@ __global__ void resSwapAddLnFwdRegK(const real* __restrict__ u, const real* __re
     if (xcr) xcr[c] = (XC)d;
   }
   if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
+}
+
+// Fused single-pass LayerNorm + pair-bias projection + transpose (C=128, H=4 or 8).
+// Computes exact FP32 normalized y in registers, projects y @ feat2d -> nb[bat, h, rem] (+ optional
+// row-attention pairMask bias), optionally writes BF16 y (for attnForwardBf with zero toBf) and xc.
+// Eliminates 110 MB FP32 intermediate buffers, cublas mm(N=4/8), transposeBatch, addMaskBiasK, and toBf.
+template <int H, class Y, class X = real>
+__global__ void lnFwdPairBias128K(const X* __restrict__ x, const real* __restrict__ g, const real* __restrict__ b,
+                                  const real* __restrict__ feat2d, const real* __restrict__ pairMask,
+                                  Y* __restrict__ y, real* __restrict__ nb, real* __restrict__ mean,
+                                  real* __restrict__ rstd, size_t rows, real eps, bf* __restrict__ xc,
+                                  int inner, int batch) {
+  __shared__ real Ws[H][128];
+  for (int i = threadIdx.x; i < H * 128; i += blockDim.x) Ws[i % H][i / H] = feat2d[i];
+  __syncthreads();
+  const int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  real gg[4], bb[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = lane + 32 * k;
+    gg[k] = g ? g[c] : (real)1;
+    bb[k] = b ? b[c] : (real)0;
+  }
+  const size_t per1 = rows / (size_t)batch;
+  for (size_t r = (size_t)blockIdx.x * warps + warp; r < rows; r += (size_t)gridDim.x * warps) {
+    const size_t bat = r / per1, rem = r % per1;
+    const size_t src = inner ? (bat * per1 + (rem % inner) * (per1 / inner) + rem / inner) : r;
+    const X* xr = x + src * 128;
+    real xv[4], s = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const real val = ldr(xr + lane + 32 * k);
+      xv[k] = val;
+      s += val;
+    }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    const real mu = s * (real)(1.0 / 128.0);
+    real v = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const real d = xv[k] - mu;
+      xv[k] = d;
+      v += d * d;
+    }
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    const real rs = rsqrt(v * (real)(1.0 / 128.0) + eps);
+    Y* yr = y ? y + r * 128 : nullptr;
+    bf* xcr = xc ? xc + r * 128 : nullptr;
+    real dot[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) dot[h] = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = lane + 32 * k;
+      const real d = xv[k];
+      const real yv = d * rs * gg[k] + bb[k];
+      if (yr) str(yr + c, yv);
+      if (xcr) xcr[c] = __float2bfloat16(d);
+#pragma unroll
+      for (int h = 0; h < H; ++h) dot[h] += yv * Ws[h][c];
+    }
+    const real mAdd = pairMask ? (real)1e9 * (pairMask[r] - (real)1) : (real)0;
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+      real acc = dot[h];
+      for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(~0u, acc, o);
+      if (!lane) nb[(bat * H + h) * per1 + rem] = acc + mAdd;
+    }
+    if (!lane) { mean[r] = mu; rstd[r] = rs; }
+  }
+}
+
+// Fused resAdd (+ optional counter-hash dropout on b) + transposed LayerNorm + pair-bias projection (C=128, H=4).
+template <int H, class Y>
+__global__ void resAddLnFwdPairBias128K(const real* __restrict__ a, const real* __restrict__ b,
+                                        real* __restrict__ sumOut, const real* __restrict__ g,
+                                        const real* __restrict__ beta, const real* __restrict__ feat2d,
+                                        Y* __restrict__ y, real* __restrict__ nb, real* __restrict__ mean,
+                                        real* __restrict__ rstd, size_t rows, real eps, bf* __restrict__ xc,
+                                        int inner, int batch, HashDrop drop = {}) {
+  __shared__ real Ws[H][128];
+  for (int i = threadIdx.x; i < H * 128; i += blockDim.x) Ws[i % H][i / H] = feat2d[i];
+  __syncthreads();
+  const int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  real gg[4], bb[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = lane + 32 * k;
+    gg[k] = g ? g[c] : (real)1;
+    bb[k] = beta ? beta[c] : (real)0;
+  }
+  const size_t per1 = rows / (size_t)batch;
+  const size_t outer = inner ? (per1 / (size_t)inner) : 1;
+  for (size_t r = (size_t)blockIdx.x * warps + warp; r < rows; r += (size_t)gridDim.x * warps) {
+    const size_t bat = r / per1, rem = r % per1;
+    const size_t src = inner ? (bat * per1 + (rem % inner) * outer + rem / inner) : r;
+    const real* ar = a + src * 128;
+    const real* br = b + src * 128;
+    real* sr = sumOut ? sumOut + src * 128 : nullptr;
+    const unsigned long long seedB = drop.active ? hashDropSeedB(drop, bat) : 0ull;
+    // For inner = L (transposed view of [batch, L, L, 128]): a_idx = rem % inner, b_idx = rem / inner.
+    const int dropAxisIdx = inner ? (drop.perRow ? (int)(rem / inner) : (int)(rem % inner)) : 0;
+    real xv[4], s = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = lane + 32 * k;
+      real bv = br[c];
+      if (drop.active) bv = applyHashDrop(bv, seedB, dropAxisIdx, c, 128, drop.perRow, drop.rate);
+      const real val = ar[c] + bv;
+      if (sr) sr[c] = val;
+      xv[k] = val;
+      s += val;
+    }
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    const real mu = s * (real)(1.0 / 128.0);
+    real v = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const real d = xv[k] - mu;
+      xv[k] = d;
+      v += d * d;
+    }
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    const real rs = rsqrt(v * (real)(1.0 / 128.0) + eps);
+    Y* yr = y ? y + r * 128 : nullptr;
+    bf* xcr = xc ? xc + r * 128 : nullptr;
+    real dot[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) dot[h] = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = lane + 32 * k;
+      const real d = xv[k];
+      const real yv = d * rs * gg[k] + bb[k];
+      if (yr) str(yr + c, yv);
+      if (xcr) xcr[c] = __float2bfloat16(d);
+#pragma unroll
+      for (int h = 0; h < H; ++h) dot[h] += yv * Ws[h][c];
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+      real acc = dot[h];
+      for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(~0u, acc, o);
+      if (!lane) nb[(bat * H + h) * per1 + rem] = acc;
+    }
+    if (!lane) { mean[r] = mu; rstd[r] = rs; }
+  }
 }
 
 struct LnSave { const real* x; real* mean; real* rstd; const void* xb = nullptr; };   // (xb: x - mean in bf16, the
@@ -319,19 +498,19 @@ inline LnSave resAddLnForward(const LayerNorm& ln, const real* a, const real* b,
   return s;
 }
 inline LnSave resSwapAddLnForwardBf(const LayerNorm& ln, const real* u, const real* base, real* sumOut,
-                                    bf* y, int A, int B, int batch = 1) {
+                                    bf* y, int A, int B, int batch = 1, HashDrop drop = {}) {
   const size_t rows = (size_t)batch * A * B;
   LnSave s{sumOut, ARENA.get(rows), ARENA.get(rows)};
   bf* xb = (BF16 && ln.saveBf) ? bfGet(rows * ln.C) : nullptr;
   if (xb) { s.xb = xb; s.x = nullptr; }
   if (ln.C == 128) {
     resSwapAddLnFwdRegK<4, bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(
-        u, base, sumOut, ln.g.w, ln.b.w, y, s.mean, s.rstd, A, B, batch, ln.eps, xb);
+        u, base, sumOut, ln.g.w, ln.b.w, y, s.mean, s.rstd, A, B, batch, ln.eps, xb, drop);
     return s;
   }
   if (ln.C == 256) {
     resSwapAddLnFwdRegK<8, bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(
-        u, base, sumOut, ln.g.w, ln.b.w, y, s.mean, s.rstd, A, B, batch, ln.eps, xb);
+        u, base, sumOut, ln.g.w, ln.b.w, y, s.mean, s.rstd, A, B, batch, ln.eps, xb, drop);
     return s;
   }
   for (int bi = 0; bi < batch; ++bi) {
@@ -372,6 +551,31 @@ inline LnSave lnForward(const LayerNorm& ln, const bf* x, real* y, size_t rows, 
   s.xb = xb;
   return s;
 }
+template <int H, class X>
+inline LnSave lnForwardPairBiasBf(const LayerNorm& ln, const X* x, const real* feat2d, const real* pairMask,
+                                  bf* yBf, real* nb, size_t rows, int inner = 0, int batch = 1) {
+  LnSave s{nullptr, ARENA.get(rows), ARENA.get(rows)};
+  const bool needXc = BF16 && (ln.saveBf || sizeof(X) == 2);
+  bf* xb = needXc ? bfGet(rows * ln.C) : nullptr;
+  if (xb) { s.xb = xb; s.x = nullptr; }
+  else if constexpr (sizeof(X) == sizeof(real)) { s.x = x; }
+  const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 2048);
+  lnFwdPairBias128K<H, bf, X><<<gr, 256, 0, STREAM>>>(
+      x, ln.g.w, ln.b.w, feat2d, pairMask, yBf, nb, s.mean, s.rstd, rows, ln.eps, xb, inner, batch);
+  return s;
+}
+template <int H>
+inline LnSave resAddLnForwardPairBiasBf(const LayerNorm& ln, const real* a, const real* b, real* sumOut,
+                                        const real* feat2d, bf* yBf, real* nb, size_t rows, int inner = 0,
+                                        int batch = 1, HashDrop drop = {}) {
+  LnSave s{sumOut, ARENA.get(rows), ARENA.get(rows)};
+  bf* xb = (BF16 && ln.saveBf) ? bfGet(rows * ln.C) : nullptr;
+  if (xb) { s.xb = xb; s.x = nullptr; }
+  const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 2048);
+  resAddLnFwdPairBias128K<H, bf><<<gr, 256, 0, STREAM>>>(
+      a, b, sumOut, ln.g.w, ln.b.w, feat2d, yBf, nb, s.mean, s.rstd, rows, ln.eps, xb, inner, batch, drop);
+  return s;
+}
 #endif
 // the same with C = 32 N: a lane holds its N channels of the row (x and dy read once) and its own partial dg, db
 // across every row it takes; the block's warps reduce through shared memory once, at the end
@@ -381,27 +585,32 @@ inline LnSave lnForward(const LayerNorm& ln, const bf* x, real* y, size_t rows, 
 
 
 struct LnPairBias { const real* dnb = nullptr; const real* w = nullptr; real* part = nullptr; const real* beta = nullptr; size_t perBatch = 0; };
-template <int N, class X = real, class DY = real, class DX = real, int HB = 0>   // (DX bf16: a bf16 running gradient)
+template <int N, class X = real, class DY = real, class DX = real, int HB = 0, bool PARAM_GRAD = true>   // (DX bf16: a bf16 running gradient; PARAM_GRAD=false: frozen weights)
 __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __restrict__ g,
                           const real* __restrict__ mean, const real* __restrict__ rstd, DX* __restrict__ dx,
                           real* __restrict__ dg, real* __restrict__ db, size_t rows, bool accumulate,
                           LnPairBias pbias = {}, unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   constexpr int C = 32 * N;
   constexpr int HW = HB > 0 ? HB : 1;
-  extern __shared__ real sh[];           // [warps][2 C]
+  extern __shared__ real sh[];           // [warps][2 C] when PARAM_GRAD; 0 bytes when frozen
   const int warps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-  real gg[N], pg[N], pb[N];
-  real pw[N][HW], bb[N];
+  real gg[N];
+  real pg[PARAM_GRAD ? N : 1], pb[PARAM_GRAD ? N : 1];
+  real pw[(PARAM_GRAD && HB > 0) ? N : 1][(PARAM_GRAD && HB > 0) ? HW : 1];
+  real bb[(PARAM_GRAD && HB > 0) ? N : 1];
   __shared__ real Ws[HW][C];   // (w transposed, a lane's channels consecutive: in registers it cost the kernel half its warps)
   if constexpr (HB > 0)
     for (int i = threadIdx.x; i < HB * C; i += blockDim.x) Ws[i % HB][i / HB] = pbias.w[i];
 #pragma unroll
   for (int k = 0; k < N; ++k) {
-    gg[k] = g ? g[lane + 32 * k] : (real)1; pg[k] = pb[k] = 0;
-    if constexpr (HB > 0) {
-      bb[k] = pbias.beta ? pbias.beta[lane + 32 * k] : (real)0;
+    gg[k] = g ? g[lane + 32 * k] : (real)1;
+    if constexpr (PARAM_GRAD) {
+      pg[k] = pb[k] = 0;
+      if constexpr (HB > 0) {
+        bb[k] = pbias.beta ? pbias.beta[lane + 32 * k] : (real)0;
 #pragma unroll
-      for (int h = 0; h < HB; ++h) pw[k][h] = 0;
+        for (int h = 0; h < HB; ++h) pw[k][h] = 0;
+      }
     }
   }
   auto row = [&](size_t r, const real* nb) {
@@ -413,13 +622,20 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
       xh[k] = (ldr(xr + lane + 32 * k) - mu) * rs;
       if constexpr (HB > 0) {
         dv[k] = dy ? ldr(dy + r * C + lane + 32 * k) : (real)0;
-        const real y = xh[k] * gg[k] + bb[k];
+        if constexpr (PARAM_GRAD) {
+          const real y = xh[k] * gg[k] + bb[k];
 #pragma unroll
-        for (int h = 0; h < HB; ++h) { dv[k] += nb[h] * Ws[h][lane + 32 * k]; pw[k][h] += y * nb[h]; }
+          for (int h = 0; h < HB; ++h) { dv[k] += nb[h] * Ws[h][lane + 32 * k]; pw[k][h] += y * nb[h]; }
+        } else {
+#pragma unroll
+          for (int h = 0; h < HB; ++h) dv[k] += nb[h] * Ws[h][lane + 32 * k];
+        }
       } else dv[k] = ldr(dy + r * C + lane + 32 * k);
       real dh = dv[k] * gg[k];
       s1 += dh; s2 += dh * xh[k];
-      pg[k] += dv[k] * xh[k]; pb[k] += dv[k];
+      if constexpr (PARAM_GRAD) {
+        pg[k] += dv[k] * xh[k]; pb[k] += dv[k];
+      }
     }
     for (int o = 16; o; o >>= 1) { s1 += __shfl_xor_sync(~0u, s1, o); s2 += __shfl_xor_sync(~0u, s2, o); }
     s1 /= C; s2 /= C;
@@ -460,6 +676,7 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
     }
   } else
     for (size_t r = (size_t)blockIdx.x * warps + warp; r < rows; r += (size_t)gridDim.x * warps) row(r, nullptr);
+  if constexpr (!PARAM_GRAD) return;
 #pragma unroll
   for (int k = 0; k < N; ++k) { sh[warp * 2 * C + lane + 32 * k] = pg[k]; sh[warp * 2 * C + C + lane + 32 * k] = pb[k]; }
   __syncthreads();
@@ -491,9 +708,18 @@ inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx,
 template <class DY, class DX = real>
 inline bool lnBackwardBf(LayerNorm& ln, const LnSave& s, const DY* dy, DX* dx, size_t rows, bool accumulate) {
   unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
-  const size_t sh = 8 * 2 * ln.C * sizeof(real);
+  const bool frozen = (ln.g.g == nullptr && ln.b.g == nullptr);
+  const size_t sh = frozen ? 0 : 8 * 2 * ln.C * sizeof(real);
   const bf* xb = static_cast<const bf*>(s.xb);
   if (!(ln.C % 32 == 0 && sh <= 48 * 1024)) return false;
+  if (frozen) {
+#define LNREGB_FRZ(N) case N: if (xb) lnBwdRegK<N, bf, DY, DX, 0, false><<<gr, 256, 0, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, nullptr, nullptr, rows, accumulate, LnPairBias{}, nullptr, nullptr); \
+                              else lnBwdRegK<N, real, DY, DX, 0, false><<<gr, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, nullptr, nullptr, rows, accumulate, LnPairBias{}, nullptr, nullptr); \
+                              return true;
+    switch (ln.C / 32) { LNREGB_FRZ(1) LNREGB_FRZ(2) LNREGB_FRZ(3) LNREGB_FRZ(4) LNREGB_FRZ(5) LNREGB_FRZ(6) LNREGB_FRZ(7) LNREGB_FRZ(8) LNREGB_FRZ(10) LNREGB_FRZ(12) LNREGB_FRZ(14) default: break; }
+#undef LNREGB_FRZ
+    return false;
+  }
   const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients in fixed point)
 #define LNREGB(N) case N: if (xb) lnBwdRegK<N, bf, DY, DX><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, LnPairBias{}, fg.fx(), fb.fx()); \
                           else lnBwdRegK<N, real, DY, DX><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, LnPairBias{}, fg.fx(), fb.fx()); \
@@ -527,7 +753,13 @@ inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx,
   if (s.xb && lnBackwardBf(ln, s, dy, dx, rows, accumulate)) return;
 #endif
   unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
-  const size_t sh = 8 * 2 * ln.C * sizeof(real);
+  const bool frozen = (ln.g.g == nullptr && ln.b.g == nullptr);
+  const size_t sh = frozen ? 0 : 8 * 2 * ln.C * sizeof(real);
+  if (frozen && ln.C % 32 == 0) {
+#define LNREG_FRZ(N) case N: lnBwdRegK<N, real, real, real, 0, false><<<gr, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, nullptr, nullptr, rows, accumulate, LnPairBias{}, nullptr, nullptr); return;
+    switch (ln.C / 32) { LNREG_FRZ(1) LNREG_FRZ(2) LNREG_FRZ(3) LNREG_FRZ(4) LNREG_FRZ(5) LNREG_FRZ(6) LNREG_FRZ(7) LNREG_FRZ(8) LNREG_FRZ(10) LNREG_FRZ(12) LNREG_FRZ(14) default: break; }
+#undef LNREG_FRZ
+  }
   const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients in fixed point)
 #define LNREG(N) case N: lnBwdRegK<N><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, LnPairBias{}, fg.fx(), fb.fx()); \
                  fg.finish(); fb.finish(); return;
@@ -564,6 +796,21 @@ inline void lnBackwardPairBias(LayerNorm& ln, const LnSave& s, const DY* dy, DX*
   if (ln.C != 128 || (H != 4 && H != 8)) { fprintf(stderr, "lnBackwardPairBias: C %d H %d\n", ln.C, H); exit(1); }
   Scratch scratch;
   const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
+  const bool frozen = (w.g == nullptr && ln.g.g == nullptr && ln.b.g == nullptr);
+  if (frozen) {
+    const LnPairBias pb{dnb, w.w, nullptr, nullptr, perBatch};
+#ifndef GRAD_F64
+    if (s.xb) {
+      const bf* xb = static_cast<const bf*>(s.xb);
+      if (H == 4) lnBwdRegK<4, bf, DY, DX, 4, false><<<gr, 256, 0, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, nullptr, nullptr, rows, accumulate, pb, nullptr, nullptr);
+      else lnBwdRegK<4, bf, DY, DX, 8, false><<<gr, 256, 0, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, nullptr, nullptr, rows, accumulate, pb, nullptr, nullptr);
+      return;
+    }
+#endif
+    if (H == 4) lnBwdRegK<4, real, DY, DX, 4, false><<<gr, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, nullptr, nullptr, rows, accumulate, pb, nullptr, nullptr);
+    else lnBwdRegK<4, real, DY, DX, 8, false><<<gr, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, nullptr, nullptr, rows, accumulate, pb, nullptr, nullptr);
+    return;
+  }
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
   const int n = ln.C * H;
   const LnPairBias pb{dnb, w.w, ARENA.get((size_t)gr * n), ln.b.w, perBatch};
@@ -794,8 +1041,18 @@ __global__ void dropAdd4K(float4* out, const float4* in, const float4* u, const 
 }
 #endif
 // a residual update's link, for a module that writes its update straight into the next pair: out = in + drop(update)
-// (keep: dropTable's, null for no dropout; perRow and rate as it was drawn)
-struct Resid { const real* in = nullptr; const unsigned char* keep = nullptr; bool perRow = true; float rate = 0; };
+// (keep: dropTable's, null for no dropout; perRow and rate as it was drawn; or counter-hash dropout via hashDrop)
+struct Resid {
+  const real* in = nullptr;
+  const unsigned char* keep = nullptr;
+  bool perRow = true;
+  float rate = 0;
+  bool hashDrop = false;
+  unsigned long long dropSeed = 0;
+  const unsigned long long* dropSeedPtr = nullptr;
+  unsigned long long dropSalt = 0;
+  unsigned long long dropMod = 0;
+};
 // out = r.in + drop(u) in one pass (u may be out)
 inline void residAdd(real* out, const Resid& r, const real* u, int A, int B, int C) {
   const size_t n = (size_t)A * B * C;
@@ -1379,14 +1636,19 @@ __global__ void gateBwdLdDiBfK(const G* __restrict__ dog, const OT* __restrict__
 // dividing 256; ld a multiple of 8; every pointer 16-byte aligned): the head's D / 8 lanes reduce its row term, and a
 // thread keeps its eight columns over the rows it strides, so the gate's bias gradient is summed here too (gGate,
 // one atomic a column a block - a separate column sum re-read what this writes, 256 of every 1024 bytes of a row)
+template <bool PARAM_GRAD = true>
 __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __restrict__ o, const uint4* __restrict__ g,
                                 uint4* __restrict__ dO, uint4* __restrict__ dgp, float* __restrict__ Di, size_t rows,
                                 int H, int D, int ld, int Q, float* __restrict__ gGate, unsigned long long* fx = nullptr) {
-  extern __shared__ float gsum[];   // [256 / (H D / 8)][H D]
+  extern __shared__ float gsum[];   // [256 / (H D / 8)][H D] when PARAM_GRAD; 0 bytes when frozen
   const int T = D / 8, W8 = H * T;   // (a row's eight-channel groups)
   const int cg = threadIdx.x % W8, rg = threadIdx.x / W8, RG = blockDim.x / W8;
   const int h = cg / T, c8 = cg % T;
-  float bs[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float bs[PARAM_GRAD ? 8 : 1];
+  if constexpr (PARAM_GRAD) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) bs[k] = 0.f;
+  }
   for (size_t row = (size_t)blockIdx.x * RG + rg; row < rows; row += (size_t)gridDim.x * RG) {
     const size_t t = row * W8 + cg, i = (row * ld + (size_t)h * D) / 8 + c8;
     const uint4 G4 = dog[t], O4 = o[t], S4 = g[i];
@@ -1402,15 +1664,19 @@ __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __re
       xw[k] = *reinterpret_cast<const uint32_t*>(&x);
       const __nv_bfloat162 d = __floats2bfloat162_rn(dg.x * ov.x * sg.x * (1.f - sg.x), dg.y * ov.y * sg.y * (1.f - sg.y));
       dw[k] = *reinterpret_cast<const uint32_t*>(&d);
-      const float2 xf = __bfloat1622float2(x), df = __bfloat1622float2(d);
+      const float2 xf = __bfloat1622float2(x);
       acc += xf.x * ov.x + xf.y * ov.y;
-      bs[2 * k] += df.x; bs[2 * k + 1] += df.y;
+      if constexpr (PARAM_GRAD) {
+        const float2 df = __bfloat1622float2(d);
+        bs[2 * k] += df.x; bs[2 * k + 1] += df.y;
+      }
     }
     dO[t] = X4;
     dgp[i] = D4;
     for (int off = T / 2; off; off >>= 1) acc += __shfl_xor_sync(~0u, acc, off);
     if (c8 == 0) { const size_t b = row / Q, q = row % Q; Di[(b * H + h) * Q + q] = acc; }
   }
+  if constexpr (!PARAM_GRAD) return;
   if (!gGate) return;
 #pragma unroll
   for (int k = 0; k < 8; ++k) gsum[rg * 8 * W8 + 8 * cg + k] = bs[k];
@@ -1440,13 +1706,12 @@ __global__ void gateSigLdBfK(bf* g, size_t rows, int C, int ld) {               
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) { bf& x = g[(t / C) * ld + t % C]; x = __float2bfloat16(1.f / (1.f + __expf(-__bfloat162float(x)))); }
 }
-inline AttnSave attnForwardBf(const Attention& a, const real* x, const real* mask, const real* nb, real* out, int B,
-                              int Q, int bdiv = 0) {
+inline AttnSave attnForwardBfPreBf(const Attention& a, const bf* xb, const real* mask, const real* nb, real* out,
+                                   int B, int Q, int bdiv = 0) {
   const int HD = a.H * a.D, roles = a.gating ? 4 : 3, P = roles * HD;
   const size_t rows = (size_t)B * Q;
   AttnSave s{};
   s.B = B; s.Q = Q; s.bf = true; s.bdiv = bdiv;
-  bf* xb = toBf(x, rows * a.C);
   const bf* W = static_cast<const bf*>(a.WpackBf);
   if (!W) {
     bf* Wtmp = bfGet((size_t)a.C * P);
@@ -1502,6 +1767,11 @@ inline AttnSave attnForwardBf(const Attention& a, const real* x, const real* mas
   s.qkvg = reinterpret_cast<real*>(qkvg); s.og = reinterpret_cast<real*>(og);
   return s;
 }
+inline AttnSave attnForwardBf(const Attention& a, const real* x, const real* mask, const real* nb, real* out, int B,
+                              int Q, int bdiv = 0) {
+  bf* xb = toBf(x, (size_t)B * Q * a.C);
+  return attnForwardBfPreBf(a, xb, mask, nb, out, B, Q, bdiv);
+}
 template <class DOUT, class DX = real>   // (DX bf16: the input gradient for a LayerNorm backward that reads it once)   // (DOUT bf16: BF16 mode's pair-track gradient)
 inline void attnBackwardBf(Attention& a, const AttnSave& s, const real* mask, const real* nb, const DOUT* dout,
                            DX* dx, real* dnb, bool accumulate) {
@@ -1527,11 +1797,19 @@ inline void attnBackwardBf(Attention& a, const AttnSave& s, const real* mask, co
     real* Di = ARENA.get(rows * a.H);
     if (a.D % 8 == 0 && a.D <= 256 && !((a.D / 8) & (a.D / 8 - 1)) && P % 8 == 0 && 256 % (HD / 8) == 0) {
       gateSummed = true;
-      const FixedSum fs(a.bg.g, (size_t)HD);
-      gateBwdLdDiBf8K<<<432, 256, 256 / (HD / 8) * HD * sizeof(float), STREAM>>>(reinterpret_cast<const uint4*>(dog),
-          reinterpret_cast<const uint4*>(ob), reinterpret_cast<const uint4*>(qkvg + 3 * HD), reinterpret_cast<uint4*>(dO),
-          reinterpret_cast<uint4*>(dqb + 3 * HD), Di, rows, a.H, a.D, P, Q, a.bg.g, fs.fx());
-      fs.finish();
+      if (!a.bg.g) {
+        const int rg = 256 / (HD / 8);
+        const unsigned gr = (unsigned)std::min<size_t>((rows + rg - 1) / rg, 2048);
+        gateBwdLdDiBf8K<false><<<gr, 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(dog),
+            reinterpret_cast<const uint4*>(ob), reinterpret_cast<const uint4*>(qkvg + 3 * HD), reinterpret_cast<uint4*>(dO),
+            reinterpret_cast<uint4*>(dqb + 3 * HD), Di, rows, a.H, a.D, P, Q, nullptr, nullptr);
+      } else {
+        const FixedSum fs(a.bg.g, (size_t)HD);
+        gateBwdLdDiBf8K<true><<<432, 256, 256 / (HD / 8) * HD * sizeof(float), STREAM>>>(reinterpret_cast<const uint4*>(dog),
+            reinterpret_cast<const uint4*>(ob), reinterpret_cast<const uint4*>(qkvg + 3 * HD), reinterpret_cast<uint4*>(dO),
+            reinterpret_cast<uint4*>(dqb + 3 * HD), Di, rows, a.H, a.D, P, Q, a.bg.g, fs.fx());
+        fs.finish();
+      }
     } else
       gateBwdLdDiBfK<<<blocks(rows * a.H * 32), 256, 0, STREAM>>>(dog, ob, qkvg + 3 * HD, dO, dqb + 3 * HD, Di, rows,
                                                                  a.H, a.D, P, Q);
@@ -1866,6 +2144,23 @@ __global__ void reluBwdBfK(bf* d, const bf* h, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n && !(__bfloat162float(h[t]) > 0.f)) d[t] = __float2bfloat16(0.f);
 }
+// Vectorized frozen-weight ReLU mask backward: 8 bf16 per thread via uint4, zero shared mem / reductions.
+__global__ void reluBwdBf8K(uint4* __restrict__ d, const uint4* __restrict__ h, size_t n8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n8) return;
+  uint4 dv = d[t];
+  const uint4 hv = h[t];
+  uint32_t* dw = &dv.x;
+  const uint32_t* hw = &hv.x;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 hf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(hw + k));
+    const float2 df = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dw + k));
+    const __nv_bfloat162 out = __floats2bfloat162_rn(hf.x > 0.f ? df.x : 0.f, hf.y > 0.f ? df.y : 0.f);
+    dw[k] = *reinterpret_cast<const uint32_t*>(&out);
+  }
+  d[t] = dv;
+}
 // the relu's backward with the first layer's bias gradient in the same pass: d[r, c] = 0 where h <= 0, and g[c] +=
 // sum over rows of the masked d (colSumBfK's layout: two columns a thread, 8 row lanes)
 __global__ void reluBwdSumBfK(__nv_bfloat162* d, const __nv_bfloat162* h, float* g, size_t rows, int C2, unsigned long long* fx = nullptr) {
@@ -1899,13 +2194,37 @@ inline TransSave transForwardBf(const Transition& t, const X* x, real* out, size
   s.xn = reinterpret_cast<real*>(xn); s.h = reinterpret_cast<real*>(h);
   return s;
 }
-inline TransSave transForwardBfPreNorm(const Transition& t, const LnSave& lnSave, bf* xn, real* out, size_t rows) {
+inline TransSave transForwardBfPreNorm(const Transition& t, const LnSave& lnSave, bf* xn, real* out, size_t rows,
+                                       const real* residIn = nullptr) {
   TransSave s; s.rows = rows; s.bf = true;
   s.ln = lnSave;
   bf* h = bfGet(rows * t.l1.N);
   linearFwdBf(t.l1, xn, h, rows, 0.f, true);
-  linearFwdBf(t.l2, h, out, rows);
+  if (residIn) linearFwdBfResid(t.l2, h, residIn, out, rows);
+  else linearFwdBf(t.l2, h, out, rows);
   s.xn = reinterpret_cast<real*>(xn); s.h = reinterpret_cast<real*>(h);
+  return s;
+}
+// Remat-only transition forward: skips l2 completely because transBackward only reads (ln, xn, h).
+template <class X>
+inline TransSave transForwardRematOnly(const Transition& t, const X* x, size_t rows) {
+  TransSave s; s.rows = rows; s.bf = BF16;
+  if (BF16) {
+    bf* xn = bfGet(rows * t.ln.C);
+    s.ln = lnForward(t.ln, x, xn, rows);
+    bf* h = bfGet(rows * t.l1.N);
+    linearFwdBf(t.l1, xn, h, rows, 0.f, true);
+    s.xn = reinterpret_cast<real*>(xn); s.h = reinterpret_cast<real*>(h);
+    return s;
+  }
+  if constexpr (sizeof(X) == sizeof(real)) {
+    s.xn = ARENA.get(rows * t.ln.C);
+    s.ln = lnForward(t.ln, x, s.xn, rows);
+    s.h = ARENA.get(rows * t.l1.N);
+    t.l1.forward(s.xn, s.h, rows);
+    reluK<<<blocks(rows * t.l1.N), 256, 0, STREAM>>>(s.h, s.h, rows * t.l1.N);
+    return s;
+  }
   return s;
 }
 template <class PD>   // (PD: the running gradient's type)
@@ -1918,7 +2237,13 @@ inline void transBackwardBf(Transition& t, const TransSave& s, const PD* dout, P
   bf* dr = bfGet(n);
   linearBwdBf(t.l2, h, db, dr, rows);
   bf* dxn = bfGet(rows * t.ln.C);   // (only the LayerNorm's backward reads it)
-  if (t.l1.N % 2 == 0) {   // the mask and l1's bias gradient in one pass
+  const bool frozenL1Bias = (!t.l1.hasBias || t.l1.b.g == nullptr);
+  if (frozenL1Bias && n % 8 == 0 && !(((uintptr_t)dr | (uintptr_t)h) & 15)) {
+    reluBwdBf8K<<<blocks(n / 8), 256, 0, STREAM>>>(
+        reinterpret_cast<uint4*>(dr), reinterpret_cast<const uint4*>(h), n / 8);
+    Linear l1 = t.l1; l1.hasBias = false;
+    linearBwdBf(l1, xn, dr, dxn, rows);
+  } else if (t.l1.N % 2 == 0) {   // the mask and l1's bias gradient in one pass
     const int C2 = t.l1.N / 2;
     const unsigned xb = (C2 + 31) / 32;
     dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));

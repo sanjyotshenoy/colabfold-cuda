@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <functional>
 #include <string>
 #include <vector>
@@ -134,9 +135,18 @@ inline const VmCalls& vmCalls() {
   static VmCalls c = [] {
     VmCalls v{};
     auto get = [](const char* name, void** fn) {
-      cudaDriverEntryPointQueryResult q;
-      GK(cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q));
-      if (q != cudaDriverEntryPointSuccess || !*fn) { fprintf(stderr, "the driver has no %s\n", name); exit(1); }
+      *fn = nullptr;
+      cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
+#if CUDART_VERSION >= 12050
+      if (cudaGetDriverEntryPointByVersion(name, fn, 12000, cudaEnableDefault, &q) == cudaSuccess &&
+          q == cudaDriverEntryPointSuccess && *fn) return;
+#endif
+      if (cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q) == cudaSuccess &&
+          q == cudaDriverEntryPointSuccess && *fn) return;
+      void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+      if (!h) h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+      if (h) *fn = dlsym(h, name);
+      if (!*fn) { fprintf(stderr, "the driver has no %s\n", name); exit(1); }
     };
     get("cuMemAddressReserve", (void**)&v.reserve); get("cuMemCreate", (void**)&v.create); get("cuMemMap", (void**)&v.map);
     get("cuMemSetAccess", (void**)&v.access); get("cuMemGetAllocationGranularity", (void**)&v.granularity);
@@ -607,23 +617,34 @@ inline void mmATBf(const bf* x, const bf* dy, float* dw, int M, int K, int N, fl
 // lt.cuh): W [K, N], or [N, K] with trans; bf16 operands, y bf16 (then the bias must be bf16: cuBLASLt has no
 // float bias for a bf16 output) or float. Plans are cached by shape; one workspace serves every call.
 template <class Y>
-inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, bool relu, Y* y, int M, int K, int N,
-                     float beta) {
-  struct Plan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
-  static std::map<std::tuple<int, int, int, bool, bool, int>, Plan> plans;
+inline bool ltLinearTry(const bf* x, const bf* w, bool trans, const void* bias, bool relu, Y* y, int M, int K, int N,
+                        float beta, const Y* c = nullptr) {
+  struct Plan {
+    cublasLtMatmulDesc_t d = nullptr;
+    cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool ok = false;
+  };
+  static std::map<std::tuple<int, int, int, bool, bool, bool, bool, int>, Plan> plans;
   void* ws = ltWorkspace();
   constexpr size_t WS = LT_WS;
-  const auto key = std::make_tuple(M, K, N, trans, relu, (int)sizeof(Y));
+  const bool hasBias = (bias != nullptr);
+  const bool hasBeta = (beta != 0.f);
+  const auto key = std::make_tuple(M, K, N, trans, relu, hasBias, hasBeta, (int)sizeof(Y));
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan p;
     GB(cublasLtMatmulDescCreate(&p.d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     const cublasOperation_t ta = trans ? CUBLAS_OP_T : CUBLAS_OP_N;
     GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
-    const cublasLtEpilogue_t ep = relu ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_BIAS;
+    const cublasLtEpilogue_t ep =
+        relu ? (hasBias ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_RELU)
+             : (hasBias ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT);
     GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof ep));
-    const cudaDataType bt = dtype<Y>();
-    GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
+    if (hasBias) {
+      const cudaDataType bt = dtype<Y>();
+      GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
+    }
     // column-major: y^T [N, M] = op(W)^T [N, K] x^T [K, M]
     GB(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16BF, trans ? K : N, trans ? N : K, trans ? K : N));
     GB(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16BF, K, M, K));
@@ -632,19 +653,32 @@ inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, boo
     GB(cublasLtMatmulPreferenceCreate(&pr));
     GB(cublasLtMatmulPreferenceSetAttribute(pr, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &WS, sizeof WS));
     cublasLtMatmulHeuristicResult_t h; int n = 0;
-    GB(cublasLtMatmulAlgoGetHeuristic(LT, p.d, p.a, p.b, p.c, p.c, pr, 1, &h, &n));
-    if (!n) { fprintf(stderr, "ltLinear: no algorithm for %d x %d x %d\n", M, K, N); exit(1); }
-    p.algo = h.algo;
+    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(LT, p.d, p.a, p.b, p.c, p.c, pr, 1, &h, &n);
     cublasLtMatmulPreferenceDestroy(pr);
+    if (hst == CUBLAS_STATUS_SUCCESS && n > 0) {
+      p.algo = h.algo;
+      p.ok = true;
+    }
     it = plans.emplace(key, p).first;
   }
   Plan& p = it->second;
-  GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
+  if (!p.ok) return false;
+  if (hasBias) GB(cublasLtMatmulDescSetAttribute(p.d, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
   const float one = 1.f;
-  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, w, p.a, x, p.b, &beta, y, p.c, y, p.c, &p.algo, ws, WS, STREAM);
+  const Y* cPtr = c ? c : y;
+  const cublasStatus_t st = cublasLtMatmul(LT, p.d, &one, w, p.a, x, p.b, &beta, cPtr, p.c, y, p.c, &p.algo, ws, WS, STREAM);
   if (st != CUBLAS_STATUS_SUCCESS) {
-    fprintf(stderr, "ltLinear %d x %d x %d trans %d relu %d out %zu beta %g: cublas %d (x %p w %p y %p b %p)\n", M, K, N,
-            trans, relu, sizeof(Y), beta, (int)st, (const void*)x, (const void*)w, (void*)y, bias);
+    p.ok = false;
+    return false;
+  }
+  return true;
+}
+template <class Y>
+inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, bool relu, Y* y, int M, int K, int N,
+                     float beta, const Y* c = nullptr) {
+  if (!ltLinearTry(x, w, trans, bias, relu, y, M, K, N, beta, c)) {
+    fprintf(stderr, "ltLinear %d x %d x %d trans %d relu %d out %zu beta %g failed\n", M, K, N,
+            trans, relu, sizeof(Y), beta);
     exit(1);
   }
 }
@@ -708,10 +742,13 @@ inline void linearFwdBf(const Linear& l, const bf* x, Y* y, size_t rows, float b
   {
     Scratch scratch;
     const bf* w = l.wbf ? static_cast<const bf*>(l.wbf) : toBf(l.w.w, (size_t)l.K * l.N);
-    if (sizeof(Y) == 2 && (l.hasBias || relu)) {   // (a float output's float bias: cuBLASLt plans it, then refuses it)
+    if (sizeof(Y) == 2 && (l.hasBias || relu)) {
       const bf* bb = l.bbf ? static_cast<const bf*>(l.bbf) : (l.hasBias ? toBf(l.b.w, l.N) : bfZeros(l.N));
       ltLinear(x, w, l.trans, bb, relu, y, (int)rows, l.K, l.N, beta);
       return;
+    }
+    if constexpr (sizeof(Y) == 4) {
+      if (!relu && l.hasBias && ltLinearTry(x, w, l.trans, l.b.w, false, y, (int)rows, l.K, l.N, beta)) return;
     }
     if (l.trans) mmBTBf(x, w, y, (int)rows, l.N, l.K, beta);
     else mmBf(x, w, y, (int)rows, l.K, l.N, beta);
@@ -721,6 +758,18 @@ inline void linearFwdBf(const Linear& l, const bf* x, Y* y, size_t rows, float b
     else biasAddK<<<blocks(rows * l.N), 256, 0, STREAM>>>(y, l.b.w, rows, l.N);
   }
   if (relu) { fprintf(stderr, "linearFwdBf: relu on a float output\n"); exit(1); }
+}
+// Fused y = x @ W + bias + residIn in a single cuBLASLt epilogue (eliminates temp output, biasAdd, and resAdd).
+inline void linearFwdBfResid(const Linear& l, const bf* x, const real* residIn, real* y, size_t rows) {
+  Scratch scratch;
+  const bf* w = l.wbf ? static_cast<const bf*>(l.wbf) : toBf(l.w.w, (size_t)l.K * l.N);
+  if (ltLinearTry(x, w, l.trans, l.hasBias ? l.b.w : nullptr, false, y, (int)rows, l.K, l.N, 1.f, residIn)) return;
+  // Safe fallback if cuBLASLt declines FP32 bias+beta=1 epilogue on any architecture/shape.
+  real* tmp = (y == residIn) ? ARENA.get(rows * l.N) : y;
+  if (l.trans) mmBTBf(x, w, tmp, (int)rows, l.N, l.K, 0.f);
+  else mmBf(x, w, tmp, (int)rows, l.K, l.N, 0.f);
+  if (l.hasBias) biasAdd(tmp, l.b.w, rows, l.N);
+  add3(y, residIn, tmp, rows * l.N);
 }
 template <class DX>
 inline void linearBwdBf(Linear& l, const bf* x, const bf* dy, DX* dx, size_t rows, bool accumulate = false) {

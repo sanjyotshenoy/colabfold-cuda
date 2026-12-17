@@ -463,16 +463,107 @@ __global__ void dropoutK(T* x, int A, int B, int C, bool perRow, bool trans, flo
   const float u = (float)(mix64(seedB ^ mix64(key)) >> 40) * (1.f / 16777216.f);
   if (u < rate) str(x + t, 0); else str(x + t, ldr(x + t) / (1 - (real)rate));
 }
+#ifndef GRAD_F64
+__global__ void dropoutBf8K(uint4* __restrict__ x, int A, int B, int C8, bool perRow, bool trans, float rate,
+                            unsigned long long seed, int batch, const unsigned long long* seedPtr,
+                            unsigned long long salt, unsigned long long modId) {
+  const size_t per = (size_t)A * B;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)batch * per * C8) return;
+  const unsigned long long effSeed =
+      seedPtr ? mix64(mix64((*seedPtr) ^ salt) * 8ull + modId) : seed;
+  const int C = C8 * 8;
+  const int c0 = (int)(t % C8) * 8;
+  const size_t r = t / C8;
+  const size_t bat = r / per, rem = r % per;
+  int a, b;
+  if (trans) { a = (int)(rem % A); b = (int)(rem / A); } else { a = (int)(rem / B); b = (int)(rem % B); }
+  const unsigned long long baseKey = perRow ? (unsigned long long)b * C + c0 : (unsigned long long)a * C + c0;
+  const unsigned long long flag = perRow ? 0ull : (1ull << 62);
+  const unsigned long long seedB = bat ? mix64(effSeed ^ (unsigned long long)bat * 0x517cc1b727220a95ull) : effSeed;
+  const float inv = 1.f / (1.f - rate);
+  uint4 v = x[t];
+  uint32_t* w = &v.x;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 fv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(w + k));
+    const float u0 = (float)(mix64(seedB ^ mix64((baseKey + 2 * k) | flag)) >> 40) * (1.f / 16777216.f);
+    const float u1 = (float)(mix64(seedB ^ mix64((baseKey + 2 * k + 1) | flag)) >> 40) * (1.f / 16777216.f);
+    const __nv_bfloat162 out = __floats2bfloat162_rn(u0 < rate ? 0.f : fv.x * inv, u1 < rate ? 0.f : fv.y * inv);
+    w[k] = *reinterpret_cast<const uint32_t*>(&out);
+  }
+  x[t] = v;
+}
+__global__ void dropoutF4K(float4* __restrict__ x, int A, int B, int C4, bool perRow, bool trans, float rate,
+                           unsigned long long seed, int batch, const unsigned long long* seedPtr,
+                           unsigned long long salt, unsigned long long modId) {
+  const size_t per = (size_t)A * B;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)batch * per * C4) return;
+  const unsigned long long effSeed =
+      seedPtr ? mix64(mix64((*seedPtr) ^ salt) * 8ull + modId) : seed;
+  const int C = C4 * 4;
+  const int c0 = (int)(t % C4) * 4;
+  const size_t r = t / C4;
+  const size_t bat = r / per, rem = r % per;
+  int a, b;
+  if (trans) { a = (int)(rem % A); b = (int)(rem / A); } else { a = (int)(rem / B); b = (int)(rem % B); }
+  const unsigned long long baseKey = perRow ? (unsigned long long)b * C + c0 : (unsigned long long)a * C + c0;
+  const unsigned long long flag = perRow ? 0ull : (1ull << 62);
+  const unsigned long long seedB = bat ? mix64(effSeed ^ (unsigned long long)bat * 0x517cc1b727220a95ull) : effSeed;
+  const float inv = 1.f / (1.f - rate);
+  float4 v = x[t];
+  float* f = &v.x;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float u = (float)(mix64(seedB ^ mix64((baseKey + k) | flag)) >> 40) * (1.f / 16777216.f);
+    f[k] = u < rate ? 0.f : f[k] * inv;
+  }
+  x[t] = v;
+}
+#endif
 // rates by module (AF2's config): row attention 0.15 per row, the four pair modules 0.25 (the ending node per
 // column), every other 0
 enum DropMod { DROP_ROW = 1, DROP_TRI_OUT, DROP_TRI_IN, DROP_TRI_START, DROP_TRI_END };
+inline HashDrop makeHashDrop(const Block& b, DropMod m) {
+  HashDrop hd{};
+  if (!b.dropout) return hd;
+  hd.active = true;
+  hd.perRow = (m != DROP_TRI_END);
+  hd.rate = (m == DROP_ROW) ? 0.15f : 0.25f;
+  hd.seed = mix64(b.dropSeed * 8 + m);
+  hd.seedPtr = b.dropSeedPtr;
+  hd.salt = b.dropSalt;
+  hd.modId = (unsigned long long)m;
+  return hd;
+}
 template <class T>
 inline void dropout(const Block& b, DropMod m, T* x, int A, int Bd, int C, bool trans, int batch = 1) {
   if (!b.dropout) return;
   const float rate = m == DROP_ROW ? 0.15f : 0.25f;
+  const bool perRow = (m != DROP_TRI_END);
+  const unsigned long long seed = mix64(b.dropSeed * 8 + m);
+#ifndef GRAD_F64
+  if constexpr (sizeof(T) == 2) {
+    if (C % 8 == 0 && !(((uintptr_t)x) & 15)) {
+      const int C8 = C / 8;
+      dropoutBf8K<<<blocks((size_t)batch * A * Bd * C8), 256, 0, STREAM>>>(
+          reinterpret_cast<uint4*>(x), A, Bd, C8, perRow, trans, rate, seed, batch,
+          b.dropSeedPtr, b.dropSalt, (unsigned long long)m);
+      return;
+    }
+  } else if constexpr (sizeof(T) == 4) {
+    if (C % 4 == 0 && !(((uintptr_t)x) & 15)) {
+      const int C4 = C / 4;
+      dropoutF4K<<<blocks((size_t)batch * A * Bd * C4), 256, 0, STREAM>>>(
+          reinterpret_cast<float4*>(x), A, Bd, C4, perRow, trans, rate, seed, batch,
+          b.dropSeedPtr, b.dropSalt, (unsigned long long)m);
+      return;
+    }
+  }
+#endif
   dropoutK<<<blocks((size_t)batch * A * Bd * C), 256, 0, STREAM>>>(
-      x, A, Bd, C, m != DROP_TRI_END, trans, rate,
-      mix64(b.dropSeed * 8 + m), batch, b.dropSeedPtr, b.dropSalt, (unsigned long long)m);
+      x, A, Bd, C, perRow, trans, rate, seed, batch, b.dropSeedPtr, b.dropSalt, (unsigned long long)m);
 }
 
 // What the backward needs from the forward, per module.
@@ -586,11 +677,19 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
   // MSA row attention with pair bias
   s.rowXn = tmp(mr * Cm);
   s.rowQ = lnForward(b.row.qn, msa, s.rowXn, mr);
-  s.rowPn = tmp(pr * Cz);
-  s.rowP = lnForward(b.row.pn, s.pair1, s.rowPn, pr);
   s.rowNb = ARENA.get(pr * 8);
-  pairBias(s.rowPn, b.row.feat2d.w, s.rowNb, L, Cz, 8, batch);
-  addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(s.rowNb, pairMask, 8, pr1, batch);
+#ifndef GRAD_F64
+  if (BF16 && Cz == 128) {
+    s.rowPn = nullptr;
+    s.rowP = lnForwardPairBiasBf<8>(b.row.pn, s.pair1, b.row.feat2d.w, pairMask, nullptr, s.rowNb, pr, 0, batch);
+  } else
+#endif
+  {
+    s.rowPn = tmp(pr * Cz);
+    s.rowP = lnForward(b.row.pn, s.pair1, s.rowPn, pr);
+    pairBias(s.rowPn, b.row.feat2d.w, s.rowNb, L, Cz, 8, batch);
+    addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(s.rowNb, pairMask, 8, pr1, batch);
+  }
   real* upd = ARENA.get(mr * Cm);
   s.rowA = attnForward(b.row.at, s.rowXn, msaMask, s.rowNb, upd, batch * S, L, rowBdiv);
   dropout(b, DROP_ROW, upd, S, L, Cm, false, batch);
@@ -617,9 +716,8 @@ inline BlockSave blockForwardT(Block& b, const real* msa, const real* pair, cons
       s.msa2 = keep(msa2);
       bf* msaTxn = bfGet(mr * Cm);
       LnSave msaTln = resSwapAddLnForwardBf(b.msaTrans.ln, updT, msa1, msa2, msaTxn, L, S, batch);
-      s.msaT = transForwardBfPreNorm(b.msaTrans, msaTln, msaTxn, upd, mr);
       T* msa3 = st(mr * Cm);
-      resAdd(msa3, msa2, upd, mr * Cm);
+      s.msaT = transForwardBfPreNorm(b.msaTrans, msaTln, msaTxn, msa3, mr, msa2);
       s.msa3 = keep(msa3);
       goto after_msa_track;
     }
@@ -657,10 +755,26 @@ after_msa_track:
   real* pu = ARENA.get(pr * Cz);
   T* pair2 = st(pr * Cz);
   T* pair3 = st(pr * Cz);
-  if (BF16 && !b.dropout && sizeof(T) == 4) {
-    s.tOut = triMulForward(b.triOut, pc, pairMask, reinterpret_cast<real*>(pair2), L, Resid{pc}, batch);
+  auto makeTriResid = [&](const real* in, DropMod m) -> Resid {
+    Resid rs{};
+    rs.in = in;
+    if (b.dropout) {
+      rs.perRow = (m != DROP_TRI_END);
+      rs.rate = 0.25f;
+      rs.hashDrop = true;
+      rs.dropSeed = mix64(b.dropSeed * 8 + m);
+      rs.dropSeedPtr = b.dropSeedPtr;
+      rs.dropSalt = b.dropSalt;
+      rs.dropMod = (unsigned long long)m;
+    }
+    return rs;
+  };
+  const bool canFusedTriResid = BF16 && sizeof(T) == 4 && (Cz % 4 == 0) &&
+                                !(((uintptr_t)pc | (uintptr_t)pair2 | (uintptr_t)pair3) & 15);
+  if (canFusedTriResid) {
+    s.tOut = triMulForward(b.triOut, pc, pairMask, reinterpret_cast<real*>(pair2), L, makeTriResid(pc, DROP_TRI_OUT), batch);
     s.tIn = triMulForward(b.triIn, pair2, pairMask, reinterpret_cast<real*>(pair3), L,
-                          Resid{reinterpret_cast<const real*>(pair2)}, batch);
+                          makeTriResid(reinterpret_cast<const real*>(pair2), DROP_TRI_IN), batch);
   } else {
     s.tOut = triMulForward(b.triOut, pc, pairMask, pu, L, Resid{}, batch);
     dropout(b, DROP_TRI_OUT, pu, L, L, Cz, false, batch);
@@ -670,22 +784,50 @@ after_msa_track:
     resAdd(pair3, pair2, pu, pr * Cz);
   }
   // triangle attention, starting node (per row)
-  s.stXn = tmp(pr * Cz);
-  s.stQ = lnForward(b.triStart.qn, pair3, s.stXn, pr);
   s.stNb = ARENA.get(pr * 4);
-  pairBias(s.stXn, b.triStart.feat2d.w, s.stNb, L, Cz, 4, batch);
-  s.stA = attnForward(b.triStart.at, s.stXn, pairMask, s.stNb, pu, batch * L, L, triBdiv);
-  dropout(b, DROP_TRI_START, pu, L, L, Cz, false, batch);
+#ifndef GRAD_F64
+  if (BF16 && Cz == 128) {
+    s.stXn = nullptr;
+    bf* stXb = bfGet(pr * Cz);
+    s.stQ = lnForwardPairBiasBf<4>(b.triStart.qn, pair3, b.triStart.feat2d.w, nullptr, stXb, s.stNb, pr, 0, batch);
+    s.stA = attnForwardBfPreBf(b.triStart.at, stXb, pairMask, s.stNb, pu, batch * L, L, triBdiv);
+  } else
+#endif
+  {
+    s.stXn = tmp(pr * Cz);
+    s.stQ = lnForward(b.triStart.qn, pair3, s.stXn, pr);
+    pairBias(s.stXn, b.triStart.feat2d.w, s.stNb, L, Cz, 4, batch);
+    s.stA = attnForward(b.triStart.at, s.stXn, pairMask, s.stNb, pu, batch * L, L, triBdiv);
+  }
   T* pair4 = st(pr * Cz);
   T* enX = pair4;
   s.pairMaskT = ARENA.get(pr);
   transposeBatch(pairMask, s.pairMaskT, batch, L, L);
-  s.enXn = tmp(pr * Cz);
   s.enNb = ARENA.get(pr * 4);
   T* pair5 = st(pr * Cz);
 #ifndef GRAD_F64
   if constexpr (sizeof(T) == 4) {
+    if (BF16 && Cz == 128) {
+      s.enXn = nullptr;
+      bf* enXb = bfGet(pr * Cz);
+      s.enQ = resAddLnForwardPairBiasBf<4>(b.triEnd.qn, pair3, pu, pair4, b.triEnd.feat2d.w, enXb, s.enNb, pr, L,
+                                           batch, makeHashDrop(b, DROP_TRI_START));
+      s.enA = attnForwardBfPreBf(b.triEnd.at, enXb, s.pairMaskT, s.enNb, pu, batch * L, L, triBdiv);
+      s.pair2 = keep(pair2); s.pair3 = keep(pair3); s.pair4 = keep(pair4); s.enX = keep(enX); s.pair5 = keep(pair5);
+      bf* pairTxn = bfGet(pr * Cz);
+      LnSave pairTln = resSwapAddLnForwardBf(b.pairTrans.ln, pu, pair4, pair5, pairTxn, L, L, batch,
+                                             makeHashDrop(b, DROP_TRI_END));
+      s.pairT = transForwardBfPreNorm(b.pairTrans, pairTln, pairTxn, pairOut, pr, pair5);
+      resWiden(msaOut, reinterpret_cast<const T*>(s.msa3), mr * Cm);
+      goto after_pair_track;
+    }
+  }
+#endif
+  dropout(b, DROP_TRI_START, pu, L, L, Cz, false, batch);
+#ifndef GRAD_F64
+  if constexpr (sizeof(T) == 4) {
     if (BF16) {
+      s.enXn = tmp(pr * Cz);
       s.enQ = resAddLnForward(b.triEnd.qn, pair3, pu, pair4, s.enXn, pr, L, batch);
       pairBias(s.enXn, b.triEnd.feat2d.w, s.enNb, L, Cz, 4, batch);
       s.enA = attnForward(b.triEnd.at, s.enXn, s.pairMaskT, s.enNb, pu, batch * L, L, triBdiv);
@@ -693,13 +835,13 @@ after_msa_track:
       s.pair2 = keep(pair2); s.pair3 = keep(pair3); s.pair4 = keep(pair4); s.enX = keep(enX); s.pair5 = keep(pair5);
       bf* pairTxn = bfGet(pr * Cz);
       LnSave pairTln = resSwapAddLnForwardBf(b.pairTrans.ln, pu, pair4, pair5, pairTxn, L, L, batch);
-      s.pairT = transForwardBfPreNorm(b.pairTrans, pairTln, pairTxn, pu, pr);
-      resAdd(pairOut, pair5, pu, pr * Cz);
+      s.pairT = transForwardBfPreNorm(b.pairTrans, pairTln, pairTxn, pairOut, pr, pair5);
       resWiden(msaOut, reinterpret_cast<const T*>(s.msa3), mr * Cm);
       goto after_pair_track;
     }
   }
 #endif
+  s.enXn = tmp(pr * Cz);
   resAdd(pair4, pair3, pu, pr * Cz);
   if (!tr) { enX = st(pr * Cz); swap01Batch(pair4, enX, batch, L, L, Cz); }
   s.enQ = lnForward(b.triEnd.qn, enX, s.enXn, pr, tr ? L : 0, batch);
@@ -760,48 +902,108 @@ inline void blockForwardNoSaveT(Block& b, const real* msa, const real* pair, con
     Scratch sc;
     (void)opmForward(b.opm, msa, msaMask, pair1, S, L, batch);
   }
-  T* msa1 = arenaGetT<T>(mr * Cm);
-  {
-    Scratch sc;
-    real* rowXn = ARENA.get(mr * Cm);
-    (void)lnForward(b.row.qn, msa, rowXn, mr);
-    real* rowPn = ARENA.get(pr * Cz);
-    (void)lnForward(b.row.pn, pair1, rowPn, pr);
-    real* rowNb = ARENA.get(pr * 8);
-    pairBias(rowPn, b.row.feat2d.w, rowNb, L, Cz, 8, batch);
-    addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(rowNb, pairMask, 8, pr1, batch);
-    real* upd = ARENA.get(mr * Cm);
-    (void)attnForward(b.row.at, rowXn, msaMask, rowNb, upd, batch * S, L, rowBdiv);
-    dropout(b, DROP_ROW, upd, S, L, Cm, false, batch);
-    resAdd(msa1, msa, upd, mr * Cm);
-  }
-  const bool tr = BF16;
-  T* msa2 = arenaGetT<T>(mr * Cm);
-  {
-    Scratch sc;
-    T* colX = msa1;
-    if (!tr) { colX = arenaGetT<T>(mr * Cm); swap01Batch(msa1, colX, batch, S, L, Cm); }
-    real* colMask = ARENA.get(mr);
-    transposeBatch(msaMask, colMask, batch, S, L);
-    real* colXn = ARENA.get(mr * Cm);
-    real* updT = ARENA.get(mr * Cm);
-    if (!b.extra) {
-      (void)lnForward(b.col.qn, colX, colXn, mr, tr ? S : 0, batch);
-      (void)attnForward(b.col.at, colXn, colMask, nullptr, updT, batch * L, S);
-    } else {
-      (void)lnForward(b.colg.qn, colX, colXn, mr, tr ? S : 0, batch);
-      (void)gaForward(b.colg.at, colXn, colMask, updT, batch * L, S);
+  T* msa3 = nullptr;
+#ifndef GRAD_F64
+  if constexpr (sizeof(T) == 4) {
+    if (BF16) {
+      Scratch scMsa;
+      real* msa1 = ARENA.get(mr * Cm);
+      real* upd = ARENA.get(mr * Cm);
+      {
+        Scratch scRow;
+        real* rowXn = ARENA.get(mr * Cm);
+        (void)lnForward(b.row.qn, msa, rowXn, mr);
+        real* rowNb = ARENA.get(pr * 8);
+        if (Cz == 128) {
+          (void)lnForwardPairBiasBf<8>(b.row.pn, pair1, b.row.feat2d.w, pairMask, nullptr, rowNb, pr, 0, batch);
+        } else {
+          real* rowPn = ARENA.get(pr * Cz);
+          (void)lnForward(b.row.pn, pair1, rowPn, pr);
+          pairBias(rowPn, b.row.feat2d.w, rowNb, L, Cz, 8, batch);
+          addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(rowNb, pairMask, 8, pr1, batch);
+        }
+        (void)attnForward(b.row.at, rowXn, msaMask, rowNb, upd, batch * S, L, rowBdiv);
+        dropout(b, DROP_ROW, upd, S, L, Cm, false, batch);
+      }
+      real* updT = ARENA.get(mr * Cm);
+      {
+        Scratch scCol;
+        real* colMask = ARENA.get(mr);
+        transposeBatch(msaMask, colMask, batch, S, L);
+        real* colXn = ARENA.get(mr * Cm);
+        if (!b.extra) {
+          (void)resAddLnForward(b.col.qn, msa, upd, msa1, colXn, mr, S, batch);
+          (void)attnForward(b.col.at, colXn, colMask, nullptr, updT, batch * L, S);
+        } else {
+          (void)resAddLnForward(b.colg.qn, msa, upd, msa1, colXn, mr, S, batch);
+          (void)gaForward(b.colg.at, colXn, colMask, updT, batch * L, S);
+        }
+      }
+      {
+        Scratch scTr;
+        real* msa2 = ARENA.get(mr * Cm);
+        bf* msaTxn = bfGet(mr * Cm);
+        LnSave msaTln = resSwapAddLnForwardBf(b.msaTrans.ln, updT, msa1, msa2, msaTxn, L, S, batch);
+        (void)transForwardBfPreNorm(b.msaTrans, msaTln, msaTxn, msaOut, mr, msa2);
+      }
+      msa3 = reinterpret_cast<T*>(msaOut);
+      goto nosave_after_msa;
     }
-    resSwapAdd(updT, msa2, L, S, Cm, msa1, batch);
   }
-  T* msa3 = arenaGetT<T>(mr * Cm);
+#endif
   {
-    Scratch sc;
-    real* upd = ARENA.get(mr * Cm);
-    (void)transForward(b.msaTrans, msa2, upd, mr);
-    resAdd(msa3, msa2, upd, mr * Cm);
+    T* msa1 = arenaGetT<T>(mr * Cm);
+    {
+      Scratch sc;
+      real* rowXn = ARENA.get(mr * Cm);
+      (void)lnForward(b.row.qn, msa, rowXn, mr);
+      real* rowNb = ARENA.get(pr * 8);
+#ifndef GRAD_F64
+      if (BF16 && Cz == 128) {
+        (void)lnForwardPairBiasBf<8>(b.row.pn, pair1, b.row.feat2d.w, pairMask, nullptr, rowNb, pr, 0, batch);
+      } else
+#endif
+      {
+        real* rowPn = ARENA.get(pr * Cz);
+        (void)lnForward(b.row.pn, pair1, rowPn, pr);
+        pairBias(rowPn, b.row.feat2d.w, rowNb, L, Cz, 8, batch);
+        addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(rowNb, pairMask, 8, pr1, batch);
+      }
+      real* upd = ARENA.get(mr * Cm);
+      (void)attnForward(b.row.at, rowXn, msaMask, rowNb, upd, batch * S, L, rowBdiv);
+      dropout(b, DROP_ROW, upd, S, L, Cm, false, batch);
+      resAdd(msa1, msa, upd, mr * Cm);
+    }
+    const bool tr = BF16;
+    T* msa2 = arenaGetT<T>(mr * Cm);
+    {
+      Scratch sc;
+      T* colX = msa1;
+      if (!tr) { colX = arenaGetT<T>(mr * Cm); swap01Batch(msa1, colX, batch, S, L, Cm); }
+      real* colMask = ARENA.get(mr);
+      transposeBatch(msaMask, colMask, batch, S, L);
+      real* colXn = ARENA.get(mr * Cm);
+      real* updT = ARENA.get(mr * Cm);
+      if (!b.extra) {
+        (void)lnForward(b.col.qn, colX, colXn, mr, tr ? S : 0, batch);
+        (void)attnForward(b.col.at, colXn, colMask, nullptr, updT, batch * L, S);
+      } else {
+        (void)lnForward(b.colg.qn, colX, colXn, mr, tr ? S : 0, batch);
+        (void)gaForward(b.colg.at, colXn, colMask, updT, batch * L, S);
+      }
+      resSwapAdd(updT, msa2, L, S, Cm, msa1, batch);
+    }
+    msa3 = arenaGetT<T>(mr * Cm);
+    {
+      Scratch sc;
+      real* upd = ARENA.get(mr * Cm);
+      (void)transForward(b.msaTrans, msa2, upd, mr);
+      resAdd(msa3, msa2, upd, mr * Cm);
+    }
+    resWiden(msaOut, msa3, mr * Cm);
   }
-  resWiden(msaOut, msa3, mr * Cm);
+nosave_after_msa:
+  const bool tr = BF16;
   real* pc = pair1;
   if (!b.opmFirst) {
     pc = ARENA.get(pr * Cz);
@@ -811,10 +1013,26 @@ inline void blockForwardNoSaveT(Block& b, const real* msa, const real* pair, con
   }
   T* pA = arenaGetT<T>(pr * Cz);
   T* pB = arenaGetT<T>(pr * Cz);
+  auto makeTriResid = [&](const real* in, DropMod m) -> Resid {
+    Resid rs{};
+    rs.in = in;
+    if (b.dropout) {
+      rs.perRow = (m != DROP_TRI_END);
+      rs.rate = 0.25f;
+      rs.hashDrop = true;
+      rs.dropSeed = mix64(b.dropSeed * 8 + m);
+      rs.dropSeedPtr = b.dropSeedPtr;
+      rs.dropSalt = b.dropSalt;
+      rs.dropMod = (unsigned long long)m;
+    }
+    return rs;
+  };
+  const bool canFusedTriResid = BF16 && sizeof(T) == 4 && (Cz % 4 == 0) &&
+                                !(((uintptr_t)pc | (uintptr_t)pA | (uintptr_t)pB) & 15);
   {
     Scratch sc;
-    if (BF16 && !b.dropout && sizeof(T) == 4) {
-      (void)triMulForward(b.triOut, pc, pairMask, reinterpret_cast<real*>(pA), L, Resid{pc}, batch);
+    if (canFusedTriResid) {
+      (void)triMulForward(b.triOut, pc, pairMask, reinterpret_cast<real*>(pA), L, makeTriResid(pc, DROP_TRI_OUT), batch);
     } else {
       real* pu = ARENA.get(pr * Cz);
       (void)triMulForward(b.triOut, pc, pairMask, pu, L, Resid{}, batch);
@@ -824,9 +1042,9 @@ inline void blockForwardNoSaveT(Block& b, const real* msa, const real* pair, con
   }
   {
     Scratch sc;
-    if (BF16 && !b.dropout && sizeof(T) == 4) {
+    if (canFusedTriResid) {
       (void)triMulForward(b.triIn, pA, pairMask, reinterpret_cast<real*>(pB), L,
-                          Resid{reinterpret_cast<const real*>(pA)}, batch);
+                          makeTriResid(reinterpret_cast<const real*>(pA), DROP_TRI_IN), batch);
     } else {
       real* pu = ARENA.get(pr * Cz);
       (void)triMulForward(b.triIn, pA, pairMask, pu, L, Resid{}, batch);
@@ -834,14 +1052,56 @@ inline void blockForwardNoSaveT(Block& b, const real* msa, const real* pair, con
       resAdd(pB, pA, pu, pr * Cz);
     }
   }
+#ifndef GRAD_F64
+  if constexpr (sizeof(T) == 4) {
+    if (BF16 && Cz == 128) {
+      Scratch sc;
+      real* pu = ARENA.get(pr * Cz);
+      {
+        Scratch scSt;
+        real* stNb = ARENA.get(pr * 4);
+        bf* stXb = bfGet(pr * Cz);
+        (void)lnForwardPairBiasBf<4>(b.triStart.qn, pB, b.triStart.feat2d.w, nullptr, stXb, stNb, pr, 0, batch);
+        (void)attnForwardBfPreBf(b.triStart.at, stXb, pairMask, stNb, pu, batch * L, L, triBdiv);
+      }
+      {
+        Scratch scEn;
+        real* pairMaskT = ARENA.get(pr);
+        transposeBatch(pairMask, pairMaskT, batch, L, L);
+        real* enNb = ARENA.get(pr * 4);
+        bf* enXb = bfGet(pr * Cz);
+        (void)resAddLnForwardPairBiasBf<4>(b.triEnd.qn, pB, pu, pA, b.triEnd.feat2d.w, enXb, enNb, pr, L, batch,
+                                           makeHashDrop(b, DROP_TRI_START));
+        (void)attnForwardBfPreBf(b.triEnd.at, enXb, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+      }
+      {
+        Scratch scTr;
+        bf* pairTxn = bfGet(pr * Cz);
+        LnSave pairTln = resSwapAddLnForwardBf(b.pairTrans.ln, pu, pA, pB, pairTxn, L, L, batch,
+                                               makeHashDrop(b, DROP_TRI_END));
+        (void)transForwardBfPreNorm(b.pairTrans, pairTln, pairTxn, pairOut, pr, pB);
+      }
+      return;
+    }
+  }
+#endif
   {
     Scratch sc;
-    real* stXn = ARENA.get(pr * Cz);
-    (void)lnForward(b.triStart.qn, pB, stXn, pr);
     real* stNb = ARENA.get(pr * 4);
-    pairBias(stXn, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
     real* pu = ARENA.get(pr * Cz);
-    (void)attnForward(b.triStart.at, stXn, pairMask, stNb, pu, batch * L, L, triBdiv);
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      bf* stXb = bfGet(pr * Cz);
+      (void)lnForwardPairBiasBf<4>(b.triStart.qn, pB, b.triStart.feat2d.w, nullptr, stXb, stNb, pr, 0, batch);
+      (void)attnForwardBfPreBf(b.triStart.at, stXb, pairMask, stNb, pu, batch * L, L, triBdiv);
+    } else
+#endif
+    {
+      real* stXn = ARENA.get(pr * Cz);
+      (void)lnForward(b.triStart.qn, pB, stXn, pr);
+      pairBias(stXn, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
+      (void)attnForward(b.triStart.at, stXn, pairMask, stNb, pu, batch * L, L, triBdiv);
+    }
     dropout(b, DROP_TRI_START, pu, L, L, Cz, false, batch);
     resAdd(pA, pB, pu, pr * Cz);
   }
@@ -851,12 +1111,21 @@ inline void blockForwardNoSaveT(Block& b, const real* msa, const real* pair, con
     if (!tr) { enX = arenaGetT<T>(pr * Cz); swap01Batch(pA, enX, batch, L, L, Cz); }
     real* pairMaskT = ARENA.get(pr);
     transposeBatch(pairMask, pairMaskT, batch, L, L);
-    real* enXn = ARENA.get(pr * Cz);
-    (void)lnForward(b.triEnd.qn, enX, enXn, pr, tr ? L : 0, batch);
     real* enNb = ARENA.get(pr * 4);
-    pairBias(enXn, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
     real* pu = ARENA.get(pr * Cz);
-    (void)attnForward(b.triEnd.at, enXn, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      bf* enXb = bfGet(pr * Cz);
+      (void)lnForwardPairBiasBf<4>(b.triEnd.qn, enX, b.triEnd.feat2d.w, nullptr, enXb, enNb, pr, tr ? L : 0, batch);
+      (void)attnForwardBfPreBf(b.triEnd.at, enXb, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    } else
+#endif
+    {
+      real* enXn = ARENA.get(pr * Cz);
+      (void)lnForward(b.triEnd.qn, enX, enXn, pr, tr ? L : 0, batch);
+      pairBias(enXn, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
+      (void)attnForward(b.triEnd.at, enXn, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    }
     dropout(b, DROP_TRI_END, pu, L, L, Cz, true, batch);
     resSwapAdd(pu, pB, L, L, Cz, pA, batch);
   }
@@ -1055,11 +1324,18 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
     Scratch sc;
     real* rowXn = ARENA.get(mr * Cm);
     (void)lnForward(b.row.qn, msa0, rowXn, mr);
-    real* rowPn = ARENA.get(pr * Cz);
-    (void)lnForward(b.row.pn, pair1, rowPn, pr);
     real* rowNb = ARENA.get(pr * 8);
-    pairBias(rowPn, b.row.feat2d.w, rowNb, L, Cz, 8, batch);
-    addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(rowNb, pairMask, 8, pr1, batch);
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      (void)lnForwardPairBiasBf<8>(b.row.pn, pair1, b.row.feat2d.w, pairMask, nullptr, rowNb, pr, 0, batch);
+    } else
+#endif
+    {
+      real* rowPn = ARENA.get(pr * Cz);
+      (void)lnForward(b.row.pn, pair1, rowPn, pr);
+      pairBias(rowPn, b.row.feat2d.w, rowNb, L, Cz, 8, batch);
+      addMaskBiasK<<<blocks(pr * 8), 256, 0, STREAM>>>(rowNb, pairMask, 8, pr1, batch);
+    }
     real* upd = ARENA.get(mr * Cm);
     (void)attnForward(b.row.at, rowXn, msaMask, rowNb, upd, batch * S, L, rowBdiv);
     dropout(b, DROP_ROW, upd, S, L, Cm, false, batch);
@@ -1106,10 +1382,26 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
 
   const Arena::Mark markP2 = ARENA.mark();
   T* pair2 = arenaGetT<T>(pr * Cz);
+  auto makeTriResidRemat = [&](const real* in, DropMod m) -> Resid {
+    Resid rs{};
+    rs.in = in;
+    if (b.dropout) {
+      rs.perRow = (m != DROP_TRI_END);
+      rs.rate = 0.25f;
+      rs.hashDrop = true;
+      rs.dropSeed = mix64(b.dropSeed * 8 + m);
+      rs.dropSeedPtr = b.dropSeedPtr;
+      rs.dropSalt = b.dropSalt;
+      rs.dropMod = (unsigned long long)m;
+    }
+    return rs;
+  };
+  const bool canFusedTriResidR = BF16 && sizeof(T) == 4 && (Cz % 4 == 0) &&
+                                 !(((uintptr_t)pc | (uintptr_t)pair2) & 15);
   {
     Scratch sc;
-    if (BF16 && !b.dropout && sizeof(T) == 4) {
-      (void)triMulForward(b.triOut, pc, pairMask, reinterpret_cast<real*>(pair2), L, Resid{pc}, batch);
+    if (canFusedTriResidR) {
+      (void)triMulForward(b.triOut, pc, pairMask, reinterpret_cast<real*>(pair2), L, makeTriResidRemat(pc, DROP_TRI_OUT), batch);
     } else {
       real* pu = ARENA.get(pr * Cz);
       (void)triMulForward(b.triOut, pc, pairMask, pu, L, Resid{}, batch);
@@ -1122,9 +1414,9 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
   T* pair3 = arenaGetT<T>(pr * Cz);
   {
     Scratch sc;
-    if (BF16 && !b.dropout && sizeof(T) == 4) {
+    if (canFusedTriResidR && !((uintptr_t)pair3 & 15)) {
       (void)triMulForward(b.triIn, pair2, pairMask, reinterpret_cast<real*>(pair3), L,
-                          Resid{reinterpret_cast<const real*>(pair2)}, batch);
+                          makeTriResidRemat(reinterpret_cast<const real*>(pair2), DROP_TRI_IN), batch);
     } else {
       real* pu = ARENA.get(pr * Cz);
       (void)triMulForward(b.triIn, pair2, pairMask, pu, L, Resid{}, batch);
@@ -1137,12 +1429,21 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
   T* pair4 = arenaGetT<T>(pr * Cz);
   {
     Scratch sc;
-    real* stXn = ARENA.get(pr * Cz);
-    (void)lnForward(b.triStart.qn, pair3, stXn, pr);
     real* stNb = ARENA.get(pr * 4);
-    pairBias(stXn, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
     real* pu = ARENA.get(pr * Cz);
-    (void)attnForward(b.triStart.at, stXn, pairMask, stNb, pu, batch * L, L, triBdiv);
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      bf* stXb = bfGet(pr * Cz);
+      (void)lnForwardPairBiasBf<4>(b.triStart.qn, pair3, b.triStart.feat2d.w, nullptr, stXb, stNb, pr, 0, batch);
+      (void)attnForwardBfPreBf(b.triStart.at, stXb, pairMask, stNb, pu, batch * L, L, triBdiv);
+    } else
+#endif
+    {
+      real* stXn = ARENA.get(pr * Cz);
+      (void)lnForward(b.triStart.qn, pair3, stXn, pr);
+      pairBias(stXn, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
+      (void)attnForward(b.triStart.at, stXn, pairMask, stNb, pu, batch * L, L, triBdiv);
+    }
     dropout(b, DROP_TRI_START, pu, L, L, Cz, false, batch);
     resAdd(pair4, pair3, pu, pr * Cz);
   }
@@ -1155,23 +1456,31 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
     if (!tr) { enX = arenaGetT<T>(pr * Cz); swap01Batch(pair4, enX, batch, L, L, Cz); }
     real* pairMaskT = ARENA.get(pr);
     transposeBatch(pairMask, pairMaskT, batch, L, L);
-    real* enXn = ARENA.get(pr * Cz);
-    (void)lnForward(b.triEnd.qn, enX, enXn, pr, tr ? L : 0, batch);
     real* enNb = ARENA.get(pr * 4);
-    pairBias(enXn, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
     real* pu = ARENA.get(pr * Cz);
-    (void)attnForward(b.triEnd.at, enXn, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      bf* enXb = bfGet(pr * Cz);
+      (void)lnForwardPairBiasBf<4>(b.triEnd.qn, enX, b.triEnd.feat2d.w, nullptr, enXb, enNb, pr, tr ? L : 0, batch);
+      (void)attnForwardBfPreBf(b.triEnd.at, enXb, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    } else
+#endif
+    {
+      real* enXn = ARENA.get(pr * Cz);
+      (void)lnForward(b.triEnd.qn, enX, enXn, pr, tr ? L : 0, batch);
+      pairBias(enXn, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
+      (void)attnForward(b.triEnd.at, enXn, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    }
     dropout(b, DROP_TRI_END, pu, L, L, Cz, true, batch);
     resSwapAdd(pu, pair5, L, L, Cz, pair4, batch);
   }
 
   // --- Reverse submodule replay + backward with LIFO boundary release ---
-  // 1. Pair transition
+  // 1. Pair transition (remat skips l2 GEMM since transBackward only reads ln, xn, h)
   {
     Range r("bw.pairTrans");
     Scratch sc;
-    real* pu = ARENA.get(pr * Cz);
-    TransSave pairT = transForward(b.pairTrans, pair5, pu, pr);
+    TransSave pairT = transForwardRematOnly(b.pairTrans, pair5, pr);
     transBackward(b.pairTrans, pairT, (const PD*)dp, dp, true);
   }
   ARENA.rewind(markP5);
@@ -1184,12 +1493,23 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
     if (!tr) { enX = arenaGetT<T>(pr * Cz); swap01Batch(pair4, enX, batch, L, L, Cz); }
     real* pairMaskT = ARENA.get(pr);
     transposeBatch(pairMask, pairMaskT, batch, L, L);
-    real* enXn = ARENA.get(pr * Cz);
-    LnSave enQ = lnForward(b.triEnd.qn, enX, enXn, pr, tr ? L : 0, batch);
     real* enNb = ARENA.get(pr * 4);
-    pairBias(enXn, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
     real* pu = ARENA.get(pr * Cz);
-    AttnSave enA = attnForward(b.triEnd.at, enXn, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    LnSave enQ{};
+    AttnSave enA{};
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      bf* enXb = bfGet(pr * Cz);
+      enQ = lnForwardPairBiasBf<4>(b.triEnd.qn, enX, b.triEnd.feat2d.w, nullptr, enXb, enNb, pr, tr ? L : 0, batch);
+      enA = attnForwardBfPreBf(b.triEnd.at, enXb, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    } else
+#endif
+    {
+      real* enXn = ARENA.get(pr * Cz);
+      enQ = lnForward(b.triEnd.qn, enX, enXn, pr, tr ? L : 0, batch);
+      pairBias(enXn, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
+      enA = attnForward(b.triEnd.at, enXn, pairMaskT, enNb, pu, batch * L, L, triBdiv);
+    }
 
     PD* dupdT = getP(pr * Cz);
     swap01Batch(dp, dupdT, batch, L, L, Cz);
@@ -1207,12 +1527,23 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
   {
     Range r("bw.triStart");
     Scratch sc;
-    real* stXn = ARENA.get(pr * Cz);
-    LnSave stQ = lnForward(b.triStart.qn, pair3, stXn, pr);
     real* stNb = ARENA.get(pr * 4);
-    pairBias(stXn, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
     real* pu = ARENA.get(pr * Cz);
-    AttnSave stA = attnForward(b.triStart.at, stXn, pairMask, stNb, pu, batch * L, L, triBdiv);
+    LnSave stQ{};
+    AttnSave stA{};
+#ifndef GRAD_F64
+    if (BF16 && Cz == 128) {
+      bf* stXb = bfGet(pr * Cz);
+      stQ = lnForwardPairBiasBf<4>(b.triStart.qn, pair3, b.triStart.feat2d.w, nullptr, stXb, stNb, pr, 0, batch);
+      stA = attnForwardBfPreBf(b.triStart.at, stXb, pairMask, stNb, pu, batch * L, L, triBdiv);
+    } else
+#endif
+    {
+      real* stXn = ARENA.get(pr * Cz);
+      stQ = lnForward(b.triStart.qn, pair3, stXn, pr);
+      pairBias(stXn, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
+      stA = attnForward(b.triStart.at, stXn, pairMask, stNb, pu, batch * L, L, triBdiv);
+    }
 
     real* dnb = ARENA.zeros(pr * 4);
     PD* dxn = getP(pr * Cz);
@@ -1258,12 +1589,11 @@ inline void blockBackwardRematT(Block& b, const real* msa0, const real* pair0, c
   }
   ARENA.rewind(markPc);
 
-  // 7. MSA transition
+  // 7. MSA transition (remat skips l2 GEMM since transBackward only reads ln, xn, h)
   {
     Range r("bw.msaTrans");
     Scratch sc;
-    real* upd = ARENA.get(mr * Cm);
-    TransSave msaT = transForward(b.msaTrans, msa2, upd, mr);
+    TransSave msaT = transForwardRematOnly(b.msaTrans, msa2, mr);
     transBackward(b.msaTrans, msaT, dm, dm, true);
   }
   ARENA.rewind(markM3);
